@@ -69,7 +69,7 @@ class SAGASweeper(PluginBase):
         # Clean up worker directory
         if os.path.exists(workspec.accessPoint):
             shutil.rmtree(workspec.accessPoint)
-            tmpLog.info(" removed {1}".format(workspec.workerID, workspec.accessPoint))
+            tmpLog.info(f" removed {workspec.accessPoint}")
         else:
             tmpLog.info("access point already removed.")
         # Return

@@ -375,7 +375,7 @@ class ARCParser:
         # Vars for APFMon
         if self.truepilot and self.monitorurl:
             environment["APFCID"] = self.pandaid
-            environment["APFFID"] = schedid
+            environment["APFFID"] = self.schedulerid
             environment["APFMON"] = self.monitorurl
             environment["FACTORYQUEUE"] = self.sitename
 
