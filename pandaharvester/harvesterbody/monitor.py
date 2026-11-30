@@ -118,11 +118,11 @@ def get_schedule_config():
     config.event_check_interval = getattr(mc, "eventBasedCheckInterval", 300)
     config.event_time_window = getattr(mc, "eventBasedTimeWindow", 450)
     config.event_max_time_window = max(getattr(mc, "eventBasedMaxTimeWindow", 3600), config.event_time_window)
-    # delay of the first check of a new worker
+    # delay of the first check of a new worker, capped by maxCheckInterval
     if config.event_based_enable:
-        config.first_check_delay = min(config.event_check_interval, check_interval)
+        config.first_check_delay = min(config.event_check_interval, config.default_check_interval)
     else:
-        config.first_check_delay = check_interval
+        config.first_check_delay = config.default_check_interval
     # how far in the future a schedule can be; beyond is regarded as wrong and made due now by reconcile
     if config.max_check_interval > 0:
         config.max_schedule_ahead = (1 + max(config.first_check_jitter, config.check_jitter)) * max(config.max_check_interval, config.check_retry_interval)
