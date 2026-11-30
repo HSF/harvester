@@ -82,9 +82,8 @@ def _check_one_worker(workspec, job_ads_all_dict, held_to_kill_list, cancel_unkn
             if (lastBatchStatus in ["3", "4"] and batchStatus not in ["3", "4"]) or (lastBatchStatus in ["4"] and batchStatus in ["3"]):
                 batchStatus = lastBatchStatus
                 tmpLog.warning(
-                    "refer to LastJobStatus={0} as new status of job submissionHost={1} batchID={2} to avoid reversal in status (Jobstatus={3})".format(
-                        lastBatchStatus, workspec.submissionHost, workspec.batchID, str(job_ads_dict["JobStatus"])
-                    )
+                    f"refer to LastJobStatus={lastBatchStatus} as new status of job submissionHost={workspec.submissionHost} batchID={workspec.batchID} "
+                    f"to avoid reversal in status (Jobstatus={job_ads_dict['JobStatus']})"
                 )
             # Propagate native condor job status
             workspec.nativeStatus = CONDOR_JOB_STATUS_MAP.get(batchStatus, "unexpected")
@@ -133,8 +132,9 @@ def _check_one_worker(workspec, job_ads_all_dict, held_to_kill_list, cancel_unkn
                     tmpLog.warning(errStr)
                     newStatus = WorkSpec.ST_failed
                 except ValueError:
-                    errStr = "got invalid ExitCode {0} of job submissionHost={1} batchID={2}. Regard the worker as failed".format(
-                        payloadExitCode_str, workspec.submissionHost, workspec.batchID
+                    errStr = (
+                        f"got invalid ExitCode {payloadExitCode_str} of job submissionHost={workspec.submissionHost} batchID={workspec.batchID}. "
+                        "Regard the worker as failed"
                     )
                     tmpLog.warning(errStr)
                     newStatus = WorkSpec.ST_failed
@@ -160,8 +160,9 @@ def _check_one_worker(workspec, job_ads_all_dict, held_to_kill_list, cancel_unkn
                             workspec.set_pilot_error(pilot_error_code, pilot_error_diag)
                     tmpLog.info(f"Payload return code = {payloadExitCode}")
             else:
-                errStr = "cannot get reasonable JobStatus of job submissionHost={0} batchID={1}. Regard the worker as failed by default".format(
-                    workspec.submissionHost, workspec.batchID
+                errStr = (
+                    f"cannot get reasonable JobStatus of job submissionHost={workspec.submissionHost} batchID={workspec.batchID}. "
+                    "Regard the worker as failed by default"
                 )
                 tmpLog.error(errStr)
                 newStatus = WorkSpec.ST_failed

@@ -424,9 +424,9 @@ class Monitor(AgentBase):
                 nJobsToReFill = tmpOut["nJobsToReFill"]
                 pandaIDs = tmpOut["pandaIDs"]
                 isChecked = tmpOut["isChecked"]
-                tmpStr = "newStatus={0} monitoredStatus={1} diag={2} "
-                tmpStr += "postProcessed={3} files={4}"
-                tmpLog.debug(tmpStr.format(newStatus, monStatus, diagMessage, workSpec.is_post_processed(), str(filesToStageOut)))
+                tmpLog.debug(
+                    f"newStatus={newStatus} monitoredStatus={monStatus} diag={diagMessage} postProcessed={workSpec.is_post_processed()} files={filesToStageOut}"
+                )
                 # check status
                 if newStatus not in WorkSpec.ST_LIST:
                     tmpLog.error(f"unknown status={newStatus}. Keep status={workSpec.status}")

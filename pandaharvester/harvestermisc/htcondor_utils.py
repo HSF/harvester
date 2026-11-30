@@ -680,9 +680,8 @@ class CondorJobManage(CondorClient, metaclass=SingletonWithID):
                         ok_batchid_list.append(batchid)
                         retMap[condor_job_id] = (True, "")
                 tmpLog.debug(
-                    "removed {0} jobs: {1} ; failed to remove {2} jobs: {3}".format(
-                        len(ok_batchid_list), ",".join(ok_batchid_list), len(ng_batchid_list), ",".join(ng_batchid_list)
-                    )
+                    f"removed {len(ok_batchid_list)} jobs: {','.join(ok_batchid_list)} ; "
+                    f"failed to remove {len(ng_batchid_list)} jobs: {','.join(ng_batchid_list)}"
                 )
         tmpLog.debug("Done")
         # Return

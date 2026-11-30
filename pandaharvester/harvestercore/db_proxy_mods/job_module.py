@@ -345,7 +345,7 @@ class JobModule(BaseModule):
         sqlE = f"SELECT {EventSpec.column_names()} FROM {eventTableName} "
         sqlE += "WHERE PandaID=:PandaID AND subStatus IN (:statusFinished,:statusFailed) "
         # sql to get file
-        sqlF = "SELECT DISTINCT {0} FROM {1} f, {2} e, {1} f2 ".format(FileSpec.column_names("f2"), fileTableName, eventTableName)
+        sqlF = f"SELECT DISTINCT {FileSpec.column_names('f2')} FROM {fileTableName} f, {eventTableName} e, {fileTableName} f2 "
         sqlF += "WHERE e.PandaID=:PandaID AND e.fileID=f.fileID "
         sqlF += "AND e.subStatus IN (:statusFinished,:statusFailed) "
         sqlF += "AND f2.fileID=f.zipFileID "
@@ -458,7 +458,7 @@ class JobModule(BaseModule):
         sqlC = f"SELECT COUNT(*) cnt FROM {jobTableName} "
         sqlC += f"WHERE ({lock_column} IS NOT NULL AND subStatus=:subStatus "
         if time_column is not None and interval_with_lock is not None:
-            sqlC += "AND ({0} IS NOT NULL AND {0}>:lockTimeLimit) ".format(time_column)
+            sqlC += f"AND ({time_column} IS NOT NULL AND {time_column}>:lockTimeLimit) "
         sqlC += ") OR subStatus=:newSubStatus "
         # count jobs
         if max_jobs > 0 and new_sub_status is not None:

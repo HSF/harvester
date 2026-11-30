@@ -65,9 +65,9 @@ def help(o=None):
         __builtins__.help(o)
     else:
         maxLen = len(max(globals(), key=len))
-        print(("{0:" + str(maxLen) + "} : {1}").format("function name", "description"))
+        print(f"{'function name':{maxLen}} : description")
         print("-" * maxLen + "- -" + "-" * maxLen)
         for i in sorted(globals()):
             v = globals()[i]
             if isinstance(v, types.FunctionType):
-                print(("{0:" + str(maxLen) + "} : {1}").format(i, v.__doc__))
+                print(f"{i:{maxLen}} : {v.__doc__}")

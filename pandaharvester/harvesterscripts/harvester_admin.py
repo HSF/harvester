@@ -301,21 +301,12 @@ def kill_workers(arguments):
         {"status": status_in, "computingSite": computingSite_in, "computingElement": computingElement_in, "submissionHost": submissionHost_in}
     )
     if retVal is not None:
-        msg_temp = (
-            "Sweeper will soon kill {n_workers} workers, with "
-            "status in {status_in}, "
-            "computingSite in {computingSite_in}, "
-            "computingElement in {computingElement_in}, "
-            "submissionHost in {submissionHost_in}"
-        )
         print(
-            msg_temp.format(
-                n_workers=retVal,
-                status_in=status_in,
-                computingSite_in=computingSite_in,
-                computingElement_in=computingElement_in,
-                submissionHost_in=submissionHost_in,
-            )
+            f"Sweeper will soon kill {retVal} workers, with "
+            f"status in {status_in}, "
+            f"computingSite in {computingSite_in}, "
+            f"computingElement in {computingElement_in}, "
+            f"submissionHost in {submissionHost_in}"
         )
     else:
         mainLogger.critical("Failed to kill workers. See panda-db_proxy.log")

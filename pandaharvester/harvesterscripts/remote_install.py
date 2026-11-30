@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import paramiko
+
 from pandaharvester.harvestercore.queue_config_mapper import QueueConfigMapper
 
 
@@ -126,7 +127,7 @@ def main():
 
         # get all dependencies
         print("getting dependencies")
-        p = subprocess.Popen("pip download -d {0} {1}; rm -rf {0}/*".format(tmpDir, harvesterGit), stdout=subprocess.PIPE, shell=True)
+        p = subprocess.Popen(f"pip download -d {tmpDir} {harvesterGit}; rm -rf {tmpDir}/*", stdout=subprocess.PIPE, shell=True)
         stdout, stderr = p.communicate()
         packages = []
         for line in stdout.split("\n"):
@@ -148,7 +149,7 @@ def main():
         # sftp
         sshClient = make_ssh_connection(sshHost, sshPort, sshUserName, sshPassword, passPhrase, privateKey, jumpHost, jumpPort)
         try:
-            sshClient.exec_command("rm -rf {0}; mkdir -p {0}".format(options.remoteBuildDir))
+            sshClient.exec_command(f"rm -rf {options.remoteBuildDir}; mkdir -p {options.remoteBuildDir}")
         except Exception:
             pass
         sftp = sshClient.open_sftp()
