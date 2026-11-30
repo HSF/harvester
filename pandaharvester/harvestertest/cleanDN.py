@@ -5,7 +5,7 @@ import sys
 
 def clean_user_id(id):
     try:
-        up = re.compile("/(DC|O|OU|C|L)=[^\/]+")
+        up = re.compile(r"/(DC|O|OU|C|L)=[^\/]+")
         username = up.sub("", id)
         up2 = re.compile("/CN=[0-9]+")
         username = up2.sub("", username)
@@ -17,7 +17,7 @@ def clean_user_id(id):
         username = username.replace("/CN=limited proxy", "")
         username = username.replace("limited proxy", "")
         username = re.sub("/CN=Robot:[^/]+", "", username)
-        pat = re.compile(".*/CN=([^\/]+)/CN=([^\/]+)")
+        pat = re.compile(r".*/CN=([^\/]+)/CN=([^\/]+)")
         mat = pat.match(username)
         if mat:
             username = mat.group(2)
@@ -44,7 +44,7 @@ out, err = p.communicate()
 
 # Convert bytes object to string object if needed
 try:
-    out =  out.decode("utf-8")
+    out = out.decode("utf-8")
 except (UnicodeDecodeError, AttributeError):
     pass
 

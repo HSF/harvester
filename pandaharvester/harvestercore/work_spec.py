@@ -130,7 +130,7 @@ class WorkSpec(SpecBase):
     def get_access_point(self):
         # replace placeholders
         if "$" in self.accessPoint:
-            patts = re.findall("\$\{([a-zA-Z\d_.]+)\}", self.accessPoint)
+            patts = re.findall(r"\$\{([a-zA-Z\d_.]+)\}", self.accessPoint)
             for patt in patts:
                 tmpKey = "${" + patt + "}"
                 tmpVar = None
@@ -139,7 +139,7 @@ class WorkSpec(SpecBase):
                 elif patt == "harvesterID":
                     tmpVar = harvester_config.master.harvester_id
                 else:
-                    _match = re.search("^_workerID_((?:\d+.)*\d)$", patt)
+                    _match = re.search(r"^_workerID_((?:\d+.)*\d)$", patt)
                     if _match:
                         workerID_str = str(self.workerID)
                         digit_list = _match.group(1).split(".")

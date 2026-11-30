@@ -19,15 +19,15 @@ class AuxExtractor(BaseExtractor):
         if trf is not None and trf.startswith("http"):
             url_list.append(trf)
         # extract source URL
-        tmpM = re.search(" --sourceURL\s+([^\s]+)", jobPars)
+        tmpM = re.search(r" --sourceURL\s+([^\s]+)", jobPars)
         if tmpM is not None:
             sourceURL = tmpM.group(1)
             jobspec.jobParams["sourceURL"] = sourceURL
             # extract sandbox
             if jobspec.jobParams["prodSourceLabel"] == "user":
-                tmpM = re.search("-a\s+([^\s]+)", jobPars)
+                tmpM = re.search(r"-a\s+([^\s]+)", jobPars)
             else:
-                tmpM = re.search("-i\s+([^\s]+)", jobPars)
+                tmpM = re.search(r"-i\s+([^\s]+)", jobPars)
             if tmpM is not None:
                 lfn = tmpM.group(1)
                 url = f"{sourceURL}/cache/{lfn}"
