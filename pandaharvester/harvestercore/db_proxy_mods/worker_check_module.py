@@ -136,6 +136,7 @@ class WorkerCheckModule(BaseModule):
         - checkedOK: True if checked successfully; sets lastCheckTime, clears firstFailTime and sets work_table.checkTime
         - firstFailTime: start of consecutive failures when checkedOK is False
         - lastEventTime: lastEventTime of the schedule as claimed
+        A worker to post-process is due at release rather than at check start, so that the check of its batch is not counted as lag.
         A worker that got a new event while leased is kept due now with at least event priority.
         Workers are updated with one statement per group of identical values.
         """
@@ -162,6 +163,8 @@ class WorkerCheckModule(BaseModule):
             priority = item["priority"]
             priorityTime = item["priorityTime"]
             lastTrigger = item["lastTrigger"]
+            if priority == WorkerCheckSpec.PRIO_POSTPROC:
+                nextCheckTime = max(nextCheckTime, timeNow)
             if new_event_time is not None and (item.get("lastEventTime") is None or new_event_time > item["lastEventTime"]):
                 # new event while leased
                 n_event += 1

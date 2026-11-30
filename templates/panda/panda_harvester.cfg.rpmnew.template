@@ -384,6 +384,12 @@ lockInterval = 600
 # interval in sec between routine checks of a worker. A monitor plugin can override it with its checkInterval parameter
 checkInterval = 1800
 
+# fraction of the check interval to randomize the first check of a worker within +-firstCheckJitter, to spread the load
+#firstCheckJitter = 0.1
+
+# fraction of the check interval to randomize next checks of a worker within +checkJitter; never earlier than the check interval
+#checkJitter = 0
+
 # upper bound in sec on the check interval of every worker, including workers whose queue configuration predates a change; 0 for none
 #maxCheckInterval = 0
 

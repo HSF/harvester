@@ -1,5 +1,6 @@
 import datetime
 import math
+import random
 import socket
 
 from pandaharvester.harvesterbody.agent_base import AgentBase
@@ -32,8 +33,10 @@ class Submitter(AgentBase):
         self.workerMaker = WorkerMaker()
         self.workerAdjuster = WorkerAdjuster(queue_config_mapper)
         self.pluginFactory = PluginFactory()
-        # delay of the first monitor check of new workers
-        self.first_check_delay = get_schedule_config()[0].first_check_delay
+        # delay of the first monitor check of new workers, randomized within +-first_check_jitter of it
+        schedule_config = get_schedule_config()[0]
+        self.first_check_delay = schedule_config.first_check_delay
+        self.first_check_jitter = schedule_config.first_check_jitter
         self.apfmon = Apfmon(self.queue_configMapper)
 
     # main loop
@@ -386,7 +389,8 @@ class Submitter(AgentBase):
                     eventsRequestParams[job_spec.PandaID].update({"isHPO": True, "jobsetID": 0, "sourceURL": job_spec.jobParams.get("sourceURL")})
             work_spec.eventsRequestParams = eventsRequestParams
         # register worker
-        tmpStat = self.dbProxy.register_worker(work_spec, jobList, locked_by, first_check_time=time_now + datetime.timedelta(seconds=self.first_check_delay))
+        first_check_delay = self.first_check_delay * (1 + random.uniform(-self.first_check_jitter, self.first_check_jitter))
+        tmpStat = self.dbProxy.register_worker(work_spec, jobList, locked_by, first_check_time=time_now + datetime.timedelta(seconds=first_check_delay))
         batch_str = f"submissionHost={work_spec.submissionHost} batchID={work_spec.batchID}"
         if not tmpStat:
             self.handle_unregistered_worker(work_spec, tmp_ret, panda_ids, tmp_log)

@@ -23,9 +23,6 @@ _active_statuses = (WorkSpec.ST_submitted, WorkSpec.ST_running, WorkSpec.ST_idle
 # monitored statuses of workers ended on the resource
 _final_mon_statuses = (WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled)
 
-# fraction of the interval to randomize next check time, to spread the load
-_jitter_fraction = 0.1
-
 # number of workers sharing the same random jitter, so that they are released with one statement
 _jitter_group_size = 50
 
@@ -95,7 +92,9 @@ def get_schedule_config():
     if hasattr(harvester_config, "fifo"):
         messages.append("[fifo] section is obsolete and ignored")
     config = types.SimpleNamespace()
-    config.jitter_fraction = _jitter_fraction
+    # fractions of the interval to randomize check time; first check within +-firstCheckJitter, next checks within +checkJitter
+    config.first_check_jitter = max(getattr(mc, "firstCheckJitter", 0.1), 0)
+    config.check_jitter = max(getattr(mc, "checkJitter", 0), 0)
     config.check_interval = check_interval
     config.max_check_interval = getattr(mc, "maxCheckInterval", getattr(mc, "fifoMaxCheckInterval", 0))
     # check interval of queues without their own, capped by maxCheckInterval
@@ -126,7 +125,7 @@ def get_schedule_config():
         config.first_check_delay = check_interval
     # how far in the future a schedule can be; beyond is regarded as wrong and made due now by reconcile
     if config.max_check_interval > 0:
-        config.max_schedule_ahead = (1 + _jitter_fraction) * max(config.max_check_interval, config.check_retry_interval)
+        config.max_schedule_ahead = (1 + max(config.first_check_jitter, config.check_jitter)) * max(config.max_check_interval, config.check_retry_interval)
     else:
         config.max_schedule_ahead = 86400
     return config, messages
@@ -362,7 +361,7 @@ class Monitor(AgentBase):
                 for workerID, (outcome, postproc) in outcome_map.items():
                     # the same jitter for each group of workers, so that they are released with one statement
                     if len(release_list) % _jitter_group_size == 0:
-                        jitter = random.uniform(-_jitter_fraction, _jitter_fraction)
+                        jitter = random.uniform(0, self.config.check_jitter)
                     release_list.append(self.make_release_item(check_specs[workerID], check_start, outcome, check_interval, jitter, postproc))
                     n_outcome[outcome] = n_outcome.get(outcome, 0) + 1
                     if postproc:
@@ -766,7 +765,7 @@ class Monitor(AgentBase):
         tmpLog = self.make_logger(_logger, f"id=monitor-{self.get_pid()}", method_name="reconcile_schedule")
         tmpLog.debug("start")
         retVal = self.dbProxy.reconcile_worker_checks(
-            self.config.default_check_interval, self.config.max_schedule_ahead, self.config.stale_check_age, jitter_fraction=self.config.jitter_fraction
+            self.config.default_check_interval, self.config.max_schedule_ahead, self.config.stale_check_age, jitter_fraction=self.config.first_check_jitter
         )
         if retVal is None:
             tmpLog.error("failed to reconcile")
