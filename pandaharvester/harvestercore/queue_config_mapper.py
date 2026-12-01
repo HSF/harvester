@@ -875,6 +875,19 @@ class QueueConfigMapper(metaclass=SingletonWithID):
             return self._get_queue_config_with_id(config_id) is not None
         return queue_name in self.queueConfig
 
+    # split items grouped without configID by their own configID if the queue is no longer in the queue config
+    def split_by_config_id(self, queue_name, config_id, items, get_config_id):
+        """
+        Return [(config_id, items)]. Without dynamic_plugin_change, workers are grouped with configID None to use the current queue config;
+        once the queue is gone, their configs at submission are used instead, which are kept in DB while in use
+        """
+        if config_id is not None or self.has_queue(queue_name):
+            return [(config_id, items)]
+        groups = {}
+        for item in items:
+            groups.setdefault(get_config_id(item), []).append(item)
+        return list(groups.items())
+
     # get queue config
     def get_queue(self, queue_name, config_id=None):
         self.load_data()

@@ -94,7 +94,10 @@ class Sweeper(AgentBase):
     # a failure with one queue does not skip the others; workers whose queue config is gone are passed to on_unconfigured if given
     def run_per_queue(self, workers_map, method_name, action, on_unconfigured=None):
         for queue_name, config_id_workspec_map in workers_map.items():
+            config_groups = []
             for config_id, workspec_list in config_id_workspec_map.items():
+                config_groups += self.queueConfigMapper.split_by_config_id(queue_name, config_id, workspec_list, lambda workspec: workspec.configID)
+            for config_id, workspec_list in config_groups:
                 queue_log = self.make_logger(_logger, f"queue={queue_name} configID={config_id}", method_name=method_name)
                 if not self.queueConfigMapper.has_queue(queue_name, config_id):
                     queue_log.error("queue config not found")

@@ -318,7 +318,10 @@ class Monitor(AgentBase):
         jitter = 0
         n_outcome = {}
         for queueName, per_config in workspecs_per_queue.items():
+            config_groups = []
             for configID, workSpecsList in per_config.items():
+                config_groups += self.queueConfigMapper.split_by_config_id(queueName, configID, workSpecsList, lambda workSpecs: workSpecs[0].configID)
+            for configID, workSpecsList in config_groups:
                 tmpQueLog = self.make_logger(_logger, f"id={locked_by} queue={queueName}", method_name="check_due_workers")
                 # queue configuration and monitor plugin; None if the queue configuration is missing
                 queueConfig = None
