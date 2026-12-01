@@ -4,7 +4,11 @@ import random
 import socket
 
 from pandaharvester.harvesterbody.agent_base import AgentBase
-from pandaharvester.harvesterbody.monitor import get_schedule_config
+from pandaharvester.harvesterbody.monitor import (
+    cap_check_interval,
+    get_first_check_delay,
+    get_schedule_config,
+)
 from pandaharvester.harvesterbody.worker_adjuster import (
     DEFAULT_JOB_TYPE,
     WorkerAdjuster,
@@ -33,10 +37,8 @@ class Submitter(AgentBase):
         self.workerMaker = WorkerMaker()
         self.workerAdjuster = WorkerAdjuster(queue_config_mapper)
         self.pluginFactory = PluginFactory()
-        # delay of the first monitor check of new workers, randomized within +-first_check_jitter of it
-        schedule_config = get_schedule_config()[0]
-        self.first_check_delay = schedule_config.first_check_delay
-        self.first_check_jitter = schedule_config.first_check_jitter
+        # schedule config to get the delay of the first monitor check of new workers
+        self.schedule_config = get_schedule_config()[0]
         self.apfmon = Apfmon(self.queue_configMapper)
 
     # main loop
@@ -389,7 +391,7 @@ class Submitter(AgentBase):
                     eventsRequestParams[job_spec.PandaID].update({"isHPO": True, "jobsetID": 0, "sourceURL": job_spec.jobParams.get("sourceURL")})
             work_spec.eventsRequestParams = eventsRequestParams
         # register worker
-        first_check_delay = self.first_check_delay * (1 + random.uniform(-self.first_check_jitter, self.first_check_jitter))
+        first_check_delay = self.get_queue_first_check_delay(queue_config)
         tmpStat = self.dbProxy.register_worker(work_spec, jobList, locked_by, first_check_time=time_now + datetime.timedelta(seconds=first_check_delay))
         batch_str = f"submissionHost={work_spec.submissionHost} batchID={work_spec.batchID}"
         if not tmpStat:
@@ -402,6 +404,20 @@ class Submitter(AgentBase):
                 tmp_log.info(f"submitted a workerID={work_spec.workerID} for PandaID={job_spec.PandaID} with {batch_str}")
             else:
                 tmp_log.error(f"failed to submit a workerID={work_spec.workerID} for PandaID={job_spec.PandaID}")
+
+    # get delay of the first monitor check of a new worker of a queue, randomized within +-firstCheckJitter of it
+    def get_queue_first_check_delay(self, queue_config):
+        first_check_delay = self.schedule_config.first_check_delay
+        # check interval of the queue from its monitor plugin parameters, the same as the monitor uses
+        monitor_params = getattr(queue_config, "monitor", None)
+        if isinstance(monitor_params, dict):
+            check_interval = monitor_params.get("checkInterval")
+            if check_interval is None:
+                check_interval = monitor_params.get("fifoCheckInterval")
+            if check_interval is not None:
+                first_check_delay = get_first_check_delay(self.schedule_config, cap_check_interval(self.schedule_config, check_interval))
+        jitter = self.schedule_config.first_check_jitter
+        return first_check_delay * (1 + random.uniform(-jitter, jitter))
 
     # handle a worker which failed to be registered: release all its jobs, and report it if it was submitted since it is unknown to harvester
     def handle_unregistered_worker(self, work_spec, tmp_ret, panda_ids, tmp_log):

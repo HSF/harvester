@@ -98,10 +98,7 @@ def get_schedule_config():
     config.check_interval = check_interval
     config.max_check_interval = getattr(mc, "maxCheckInterval", getattr(mc, "fifoMaxCheckInterval", 0))
     # check interval of queues without their own, capped by maxCheckInterval
-    if config.max_check_interval > 0:
-        config.default_check_interval = min(check_interval, config.max_check_interval)
-    else:
-        config.default_check_interval = check_interval
+    config.default_check_interval = cap_check_interval(config, check_interval)
     config.check_retry_interval = getattr(mc, "checkRetryInterval", min(300, check_interval))
     config.lock_interval = mc.lockInterval
     config.max_workers = mc.maxWorkers
@@ -118,17 +115,32 @@ def get_schedule_config():
     config.event_check_interval = getattr(mc, "eventBasedCheckInterval", 300)
     config.event_time_window = getattr(mc, "eventBasedTimeWindow", 450)
     config.event_max_time_window = max(getattr(mc, "eventBasedMaxTimeWindow", 3600), config.event_time_window)
-    # delay of the first check of a new worker, capped by maxCheckInterval
-    if config.event_based_enable:
-        config.first_check_delay = min(config.event_check_interval, config.default_check_interval)
-    else:
-        config.first_check_delay = config.default_check_interval
+    # delay of the first check of a new worker of queues without their own check interval
+    config.first_check_delay = get_first_check_delay(config, config.default_check_interval)
     # how far in the future a schedule can be; beyond is regarded as wrong and made due now by reconcile
     if config.max_check_interval > 0:
         config.max_schedule_ahead = (1 + max(config.first_check_jitter, config.check_jitter)) * max(config.max_check_interval, config.check_retry_interval)
     else:
         config.max_schedule_ahead = 86400
     return config, messages
+
+
+def cap_check_interval(config, check_interval):
+    """
+    Cap a check interval by maxCheckInterval of the schedule config.
+    """
+    if config.max_check_interval > 0:
+        return min(check_interval, config.max_check_interval)
+    return check_interval
+
+
+def get_first_check_delay(config, check_interval):
+    """
+    Get the delay of the first check of a new worker from its capped check interval; shorter with event-based check.
+    """
+    if config.event_based_enable:
+        return min(config.event_check_interval, check_interval)
+    return check_interval
 
 
 def make_check_result(work_spec, status, diag_message="", n_jobs_to_refill=None):
@@ -249,9 +261,7 @@ class Monitor(AgentBase):
         if check_interval is None:
             return self.config.default_check_interval
         # maxCheckInterval caps the interval, also for workers whose queue configuration predates a change
-        if self.config.max_check_interval > 0:
-            check_interval = min(check_interval, self.config.max_check_interval)
-        return check_interval
+        return cap_check_interval(self.config, check_interval)
 
     # make an item to release a worker with its next schedule
     def make_release_item(self, check_spec, check_start, outcome, interval, jitter, postproc=False):

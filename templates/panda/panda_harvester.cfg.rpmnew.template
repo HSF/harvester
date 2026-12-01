@@ -381,7 +381,8 @@ maxWorkers = 500
 # lease of workers being checked in sec; workers are checked again after this if a thread dies while checking them
 lockInterval = 600
 
-# interval in sec between routine checks of a worker. A monitor plugin can override it with its checkInterval parameter
+# interval in sec between routine checks of a worker, also the delay of its first check.
+# A queue can override it with checkInterval in its monitor plugin parameters, or in its common parameters
 checkInterval = 1800
 
 # fraction of the check interval to randomize the first check of a worker within +-firstCheckJitter, to spread the load
