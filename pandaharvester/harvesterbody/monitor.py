@@ -38,7 +38,6 @@ _event_delivery_cache_keys = ("_monitor_event_last_delivery", "_universal")
 
 # obsolete monitor parameters, mostly removed with the fifo, to warn about
 _removed_params = (
-    "sleepTime",
     "fifoEnable",
     "fifoSleepTimeMilli",
     "fifoCheckInterval",
@@ -58,6 +57,7 @@ _removed_params = (
 _renamed_params = (
     ("fifoMaxCheckInterval", "maxCheckInterval"),
     ("fifoMaxPreemptInterval", "postProcessPriorityInterval"),
+    ("sleepTime", "idleSleepTime"),
 )
 
 
@@ -109,7 +109,7 @@ def get_schedule_config():
     config.worker_queue_time_limit = getattr(mc, "workerQueueTimeLimit", 172800)
     config.post_process_timeout = getattr(mc, "postProcessTimeout", 0)
     config.worker_max_lifetime_hours = getattr(mc, "workerMaxLifetimeHours", 720)
-    config.idle_sleep_time = getattr(mc, "idleSleepTime", 10)
+    config.idle_sleep_time = getattr(mc, "idleSleepTime", getattr(mc, "sleepTime", 10))
     config.idle_log_interval = getattr(mc, "idleLogInterval", 300)
     config.reconcile_interval = getattr(mc, "reconcileInterval", 600)
     config.stale_check_age = getattr(mc, "staleCheckAge", 3 * check_interval)
