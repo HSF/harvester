@@ -77,6 +77,7 @@ class QueueModule(BaseModule):
                 self.execute(sqlD, {":queueName": queueName})
                 # commit
                 self.commit()
+                tmpLog.info(f"deleted {queueName} since not active in queue config")
         # loop over queues
         for queueName in panda_queue_list:
             queueConfig = queue_config_mapper.get_queue(queueName)
