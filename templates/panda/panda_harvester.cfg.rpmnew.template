@@ -414,9 +414,6 @@ checkTimeout = 3600
 # max interval in sec a post-processing worker is checked before others
 #postProcessPriorityInterval = 60
 
-# lower bound in sec on useCondorHistoryMaxAge of HTCondorMonitor, including workers whose queue configuration predates a change; 0 for none
-#historyMaxAgeFloor = 86400
-
 # workers will be killed if stuck queuing (submitted) for longer than this
 workerQueueTimeLimit = 172800
 
@@ -429,8 +426,9 @@ postProcessTimeout = 0
 #pluginCacheRefreshInterval = 240
 
 # workers will be killed if alive for longer than this many hours since creation; 0 to disable. Default 720 (30 days).
-# Workers of a queue no longer in the queue configuration cannot be checked, killed or cleaned up;
-# once older than this, the monitor sets them to cancelled without killing, and the sweeper deletes them from DB without cleanup
+# Workers of a queue no longer in the queue configuration are handled with the queue configuration they were submitted with, kept in DB;
+# those without one cannot be checked, killed or cleaned up, and once older than this, the monitor sets them to cancelled without killing,
+# and the sweeper deletes them from DB without cleanup
 #workerMaxLifetimeHours = 720
 
 # enable event-based monitor check, to check workers soon after they are updated on the resource
