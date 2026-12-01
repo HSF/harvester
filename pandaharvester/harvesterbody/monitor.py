@@ -423,7 +423,7 @@ class Monitor(AgentBase):
             chunk_outcome_map = {}
             # loop over workSpecs
             for workSpec in workSpecs:
-                tmpLog = self.make_logger(_logger, f"id={lockedBy} workerID={workSpec.workerID}", method_name="check_and_update_workers")
+                tmpLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName} workerID={workSpec.workerID}", method_name="check_and_update_workers")
                 tmpOut = tmpRetMap[workSpec.workerID]
                 oldStatus = tmpOut["oldStatus"]
                 newStatus = tmpOut["newStatus"]
@@ -436,17 +436,18 @@ class Monitor(AgentBase):
                 nJobsToReFill = tmpOut["nJobsToReFill"]
                 pandaIDs = tmpOut["pandaIDs"]
                 isChecked = tmpOut["isChecked"]
-                tmpLog.debug(
-                    f"newStatus={newStatus} monitoredStatus={monStatus} diag={diagMessage} postProcessed={workSpec.is_post_processed()} files={filesToStageOut}"
-                )
                 # check status
                 if newStatus not in WorkSpec.ST_LIST:
                     tmpLog.error(f"unknown status={newStatus}. Keep status={workSpec.status}")
                     newStatus = workSpec.status
                     monStatus = workSpec.status
                     isChecked = False
-                # update worker
+                # update worker; status stays when newStatus would reverse it
                 workSpec.set_status(newStatus)
+                tmpLog.debug(
+                    f"oldStatus={oldStatus} newStatus={newStatus} monitoredStatus={monStatus} workSpecStatus={workSpec.status} diag={diagMessage} "
+                    f"postProcessed={workSpec.is_post_processed()} files={filesToStageOut}"
+                )
                 workSpec.set_work_attributes(workAttributes)
                 workSpec.set_dialog_message(diagMessage)
                 if monStatus == WorkSpec.ST_failed:
@@ -477,7 +478,6 @@ class Monitor(AgentBase):
                     filesToStageOutList[workSpec.workerID] = filesToStageOut
                 # apfmon status update
                 if newStatus != oldStatus:
-                    tmpQueLog.debug(f"newStatus: {newStatus} monStatus: {monStatus} oldStatus: {oldStatus} workSpecStatus: {workSpec.status}")
                     self.apfmon.update_worker(workSpec, monStatus)
                 # outcome
                 if workSpec.is_final_status():
@@ -493,7 +493,7 @@ class Monitor(AgentBase):
             tmpRet = self.dbProxy.update_jobs_workers(jobSpecs, workSpecs, lockedBy, pandaIDsList)
             if not tmpRet:
                 for workSpec in workSpecs:
-                    tmpLog = self.make_logger(_logger, f"id={lockedBy} workerID={workSpec.workerID}", method_name="check_and_update_workers")
+                    tmpLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName} workerID={workSpec.workerID}", method_name="check_and_update_workers")
                     tmpLog.error("failed to update the DB. Will retry")
                     chunk_outcome_map[workSpec.workerID] = ("retry", False)
             else:
