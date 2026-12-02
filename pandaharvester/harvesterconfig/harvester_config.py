@@ -87,7 +87,7 @@ for tmpSection in tmpConf.sections():
         # use env vars
         if isinstance(tmpVal, str) and tmpVal.startswith("$"):
             tmpVal = env_var_parse(tmpVal)
-        # convert string to bool/int
+        # convert string to bool/int/float
         if not isinstance(tmpVal, str):
             pass
         elif tmpVal == "True":
@@ -98,6 +98,8 @@ for tmpSection in tmpConf.sections():
             tmpVal = None
         elif re.match(r"^\d+$", tmpVal):
             tmpVal = int(tmpVal)
+        elif re.match(r"^-?(\d+\.\d*|\.\d+)$", tmpVal):
+            tmpVal = float(tmpVal)
         elif "\n" in tmpVal and (re.match(r"^\W*\[.*\]\W*$", tmpVal.replace("\n", "")) or re.match(r"^\W*\{.*\}\W*$", tmpVal.replace("\n", ""))):
             tmpVal = json.loads(tmpVal)
             nested_obj_env_var_sub(tmpVal)
