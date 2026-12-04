@@ -7,6 +7,7 @@ import copy
 import datetime
 import functools
 import os
+import random
 import re
 import sys
 import threading
@@ -42,6 +43,10 @@ conLock = threading.Lock()
 _write_sql_pattern = re.compile(r"^(INSERT|UPDATE|DELETE)| FOR UPDATE", re.I)
 # placeholders such as :PandaID
 _placeholder_pattern = re.compile(":[^ $,)]+")
+# MariaDB errors of lock conflicts (lock wait timeout, deadlock); after rollback, a method being one transaction can be run again
+_lock_conflict_error_codes = (1205, 1213)
+# max number of attempts of a method to retry on lock conflicts
+_lock_conflict_max_attempts = 3
 
 
 # make a list of bind variables for IN, filling var_map
@@ -103,20 +108,43 @@ def _get_method_logger(func, exc_traceback):
     return make_logger(method_name=func.__name__)
 
 
+# check if an exception is a lock conflict of MariaDB
+def _is_lock_conflict(exc):
+    if harvester_config.db.engine != "mariadb":
+        return False
+    # errno of mysql.connector, or the first argument of MySQLdb
+    code = getattr(exc, "errno", None)
+    if code is None and exc.args and isinstance(exc.args[0], int):
+        code = exc.args[0]
+    return code in _lock_conflict_error_codes
+
+
 # decorator for DB proxy methods: on any exception, roll back, dump the error, and return a fresh copy of default
-def db_error_handler(default=None):
+# with retry_on_lock_conflict, a method failed by a lock conflict is run again after rollback; only for methods being one transaction
+def db_error_handler(default=None, retry_on_lock_conflict=False):
     def decorator(func):
         @functools.wraps(func)
         def wrapper(self, *args, **kwargs):
-            try:
-                return func(self, *args, **kwargs)
-            except Exception as e:
-                # roll back
-                self.rollback()
-                # dump error
-                core_utils.dump_error_message(_get_method_logger(func, e.__traceback__))
-                # return
-                return copy.deepcopy(default)
+            n_attempt = 1
+            while True:
+                try:
+                    return func(self, *args, **kwargs)
+                except Exception as e:
+                    # roll back
+                    self.rollback()
+                    # retry
+                    if retry_on_lock_conflict and n_attempt < _lock_conflict_max_attempts and _is_lock_conflict(e):
+                        wait_time = random.uniform(0.1, 1) * n_attempt
+                        _get_method_logger(func, e.__traceback__).warning(
+                            f"lock conflict at attempt {n_attempt}; retry in {wait_time:.1f} sec. {e.__class__.__name__}: {e}"
+                        )
+                        time.sleep(wait_time)
+                        n_attempt += 1
+                        continue
+                    # dump error
+                    core_utils.dump_error_message(_get_method_logger(func, e.__traceback__))
+                    # return
+                    return copy.deepcopy(default)
 
         return wrapper
 

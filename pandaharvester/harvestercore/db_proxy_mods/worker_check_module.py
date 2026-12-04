@@ -33,7 +33,7 @@ _non_final_statuses = _active_statuses + (WorkSpec.ST_ready, WorkSpec.ST_pending
 # DB proxy module for the worker check schedule of the monitor
 class WorkerCheckModule(BaseModule):
     # claim due workers to check with a lease, and get their worker records
-    @db_error_handler(default=(None, {}, {}))
+    @db_error_handler(default=(None, {}, {}), retry_on_lock_conflict=True)
     def claim_workers_to_check(self, locked_by, max_workers, lock_interval):
         """
         Claim up to max_workers due workers, ordered by priority then by next check time.
@@ -126,7 +126,7 @@ class WorkerCheckModule(BaseModule):
         return lock_token, workspecs_per_queue, check_specs
 
     # release workers claimed by claim_workers_to_check, with their next schedule
-    @db_error_handler(default=False)
+    @db_error_handler(default=False, retry_on_lock_conflict=True)
     def release_checked_workers(self, lock_token, check_start_time, release_list):
         """
         Release claimed workers. Each item of release_list is a dict:
@@ -216,11 +216,12 @@ class WorkerCheckModule(BaseModule):
         return True
 
     # make workers reported by event-based check due now
-    @db_error_handler(default=0)
+    @db_error_handler(default=0, retry_on_lock_conflict=True)
     def apply_worker_events(self, event_list):
         """
         event_list is a list of (workerID, eventTime), eventTime being a naive UTC datetime of the change on the resource.
         An event is applied only if newer than the last applied event of the worker, which ignores repeated reports.
+        Of several events of a worker in event_list, only the latest is applied.
         Return the number of events applied.
         """
         tmpLog = make_logger(method_name="apply_worker_events")
@@ -233,8 +234,13 @@ class WorkerCheckModule(BaseModule):
         sqlU += "priority=CASE WHEN priority<:prio2 THEN :prio3 ELSE priority END,"
         sqlU += "lastTrigger=:lastTrigger,lastEventTime=:eventTime1 "
         sqlU += "WHERE workerID=:workerID AND (lastEventTime IS NULL OR lastEventTime<:eventTime2) "
-        varMaps = []
+        # the latest event of each worker, in workerID order to lock rows in the same order as other transactions
+        latest_event_map = {}
         for workerID, eventTime in event_list:
+            if workerID not in latest_event_map or eventTime > latest_event_map[workerID]:
+                latest_event_map[workerID] = eventTime
+        varMaps = []
+        for workerID, eventTime in sorted(latest_event_map.items()):
             varMaps.append(
                 {
                     ":prio1": WorkerCheckSpec.PRIO_EVENT,
