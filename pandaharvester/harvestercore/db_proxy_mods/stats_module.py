@@ -8,7 +8,7 @@ import datetime
 from pandaharvester.harvestercore import core_utils
 from pandaharvester.harvestercore.db_proxy_mods.base_module import (
     BaseModule,
-    _bind_in,
+    bind_in,
     db_error_handler,
     jobTableName,
     make_logger,
@@ -118,7 +118,7 @@ class StatsModule(BaseModule):
         # bind variables of sites, shared by the two queries
         varMap = dict()
         if filter_site_list is not None:
-            filter_queue_str = _bind_in("site", filter_site_list, varMap)
+            filter_queue_str = bind_in("site", filter_site_list, varMap)
         # sql to get nQueueLimit
         sqlQ = f"SELECT queueName, jobType, resourceType, nNewWorkers FROM {pandaQueueTableName} "
         if filter_site_list is not None:
@@ -281,7 +281,7 @@ class StatsModule(BaseModule):
         sqlJ = "SELECT jt.status, jt.computingSite, jt.resourceType, jt.nCore, COUNT(*) cnt "
         sqlJ += f"FROM {jobTableName} jt "
         if filter_site_list is not None:
-            sqlJ += f"WHERE jt.computingSite IN ({_bind_in('site', filter_site_list, varMap)}) "
+            sqlJ += f"WHERE jt.computingSite IN ({bind_in('site', filter_site_list, varMap)}) "
         sqlJ += "GROUP BY jt.status,jt.computingSite, jt.resourceType, jt.nCore "
         self.execute(sqlJ, varMap)
         resJ = self.cur.fetchall()

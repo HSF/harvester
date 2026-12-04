@@ -13,7 +13,7 @@ import json
 from pandaharvester.harvestercore import core_utils
 from pandaharvester.harvestercore.db_proxy_mods.base_module import (
     BaseModule,
-    _bind_in,
+    bind_in,
     db_error_handler,
     make_logger,
     workerTargetCacheTableName,
@@ -83,7 +83,7 @@ class WorkerTargetCacheModule(BaseModule):
         # delete changed and gone targets
         for chunk in _chunks(keys_to_delete):
             varMap = {}
-            sqlD = f"DELETE FROM {workerTargetCacheTableName} WHERE targetKey IN ({_bind_in('k', chunk, varMap)}) "
+            sqlD = f"DELETE FROM {workerTargetCacheTableName} WHERE targetKey IN ({bind_in('k', chunk, varMap)}) "
             self.execute(sqlD, varMap)
         # insert new and changed targets; ignore rows written meanwhile by another refresh
         sqlI = f"INSERT IGNORE INTO {workerTargetCacheTableName} ({WorkerTargetCacheSpec.column_names()}) "
@@ -115,7 +115,7 @@ class WorkerTargetCacheModule(BaseModule):
             for chunk in _chunks(keys):
                 varMap = {}
                 sqlS = f"SELECT targetKey,targetID,targetAttributes,updateTime FROM {workerTargetCacheTableName} "
-                sqlS += f"WHERE targetKey IN ({_bind_in('k', chunk, varMap)}) "
+                sqlS += f"WHERE targetKey IN ({bind_in('k', chunk, varMap)}) "
                 self.execute(sqlS, varMap)
                 rows += self.cur.fetchall()
         self.commit()
@@ -149,7 +149,7 @@ class WorkerTargetCacheModule(BaseModule):
         n_deleted = 0
         for chunk in _chunks(hosts):
             varMap = {}
-            sqlD = f"DELETE FROM {workerTargetCacheTableName} WHERE targetHost IN ({_bind_in('h', chunk, varMap)}) "
+            sqlD = f"DELETE FROM {workerTargetCacheTableName} WHERE targetHost IN ({bind_in('h', chunk, varMap)}) "
             self.execute(sqlD, varMap)
             n_deleted += self.cur.rowcount
         self.commit()

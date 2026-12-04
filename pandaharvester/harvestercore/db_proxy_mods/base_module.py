@@ -43,19 +43,30 @@ conLock = threading.Lock()
 _write_sql_pattern = re.compile(r"^(INSERT|UPDATE|DELETE)| FOR UPDATE", re.I)
 # placeholders such as :PandaID
 _placeholder_pattern = re.compile(":[^ $,)]+")
+# suffix of bind variables named after values
+_bind_suffix_pattern = re.compile(r"\w+", re.ASCII)
 # MariaDB errors of lock conflicts (lock wait timeout, deadlock); after rollback, a method being one transaction can be run again
 _lock_conflict_error_codes = (1205, 1213)
 # max number of attempts of a method to retry on lock conflicts
 _lock_conflict_max_attempts = 3
 
 
-# make a list of bind variables for IN, filling var_map
-def _bind_in(prefix, values, var_map):
-    names = []
+# make a comma-separated list of bind variables for SQL IN, filling var_map
+# variables are named after prefix plus the index of the value, or plus the value itself with value_as_suffix
+def bind_in(prefix, values, var_map, value_as_suffix=False):
+    names = {}
     for idx, val in enumerate(values):
-        name = f":{prefix}{idx}"
+        if value_as_suffix:
+            suffix = str(val)
+            # the name must be one word, as placeholders are parsed in SQL
+            if _bind_suffix_pattern.fullmatch(suffix) is None:
+                raise ValueError(f"{val!r} cannot be a suffix of a bind variable; only letters, digits and underscores are allowed")
+        else:
+            suffix = idx
+        name = f":{prefix}{suffix}"
+        # the same value only once with value_as_suffix
+        names[name] = None
         var_map[name] = val
-        names.append(name)
     return ",".join(names)
 
 

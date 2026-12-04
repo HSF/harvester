@@ -13,7 +13,7 @@ import random
 from pandaharvester.harvestercore import core_utils
 from pandaharvester.harvestercore.db_proxy_mods.base_module import (
     BaseModule,
-    _bind_in,
+    bind_in,
     db_error_handler,
     jobWorkerTableName,
     make_logger,
@@ -56,37 +56,47 @@ class WorkerCheckModule(BaseModule):
         if not candidates:
             self.commit()
             return lock_token, {}, {}
-        # lease candidates unless leased by others in the meantime, or already checked and released by others with a new schedule
+        # lease candidates unless leased by others in the meantime
+        # no condition on indexed columns other than the primary key, so that only candidate rows are locked, in primary key order
+        # as release_checked_workers does; otherwise a range scan on the nextCheckTime index could lock rows leased by others and deadlock
         varMap = {
             ":lockedBy": lock_token,
             ":lockedUntil": timeNow + datetime.timedelta(seconds=lock_interval),
             ":lockTimeLimit": timeNow,
-            ":timeNow": timeNow,
         }
         sqlL = f"UPDATE {workerCheckTableName} SET lockedBy=:lockedBy,lockedUntil=:lockedUntil "
-        sqlL += f"WHERE workerID IN ({_bind_in('wID', candidates, varMap)}) "
-        sqlL += "AND nextCheckTime<=:timeNow AND (lockedBy IS NULL OR lockedUntil<:lockTimeLimit) "
+        sqlL += f"WHERE workerID IN ({bind_in('wID', candidates, varMap)}) AND (lockedBy IS NULL OR lockedUntil<:lockTimeLimit) "
         self.execute(sqlL, varMap)
-        self.commit()
         # get schedule of workers leased by this claim
         varMap = {":lockedBy": lock_token}
         sqlS = f"SELECT {WorkerCheckSpec.column_names()} FROM {workerCheckTableName} "
-        sqlS += f"WHERE workerID IN ({_bind_in('wID', candidates, varMap)}) AND lockedBy=:lockedBy "
+        sqlS += f"WHERE workerID IN ({bind_in('wID', candidates, varMap)}) AND lockedBy=:lockedBy "
         self.execute(sqlS, varMap)
         check_specs = {}
+        not_due = []
         for res in self.cur.fetchall():
             check_spec = WorkerCheckSpec()
             check_spec.pack(res)
+            # checked and released by others with a new schedule in the meantime
+            if check_spec.nextCheckTime is not None and check_spec.nextCheckTime > timeNow:
+                not_due.append(check_spec.workerID)
+                continue
             check_specs[check_spec.workerID] = check_spec
+        # release workers not due
+        if not_due:
+            varMap = {":lockedBy": lock_token}
+            sqlR = f"UPDATE {workerCheckTableName} SET lockedBy=NULL,lockedUntil=NULL "
+            sqlR += f"WHERE workerID IN ({bind_in('wID', not_due, varMap)}) AND lockedBy=:lockedBy "
+            self.execute(sqlR, varMap)
+        self.commit()
         if not check_specs:
-            self.commit()
-            tmpLog.debug(f"lost all {len(candidates)} candidates to other claims")
+            tmpLog.debug(f"lost all {len(candidates)} candidates to other claims or new schedules")
             return lock_token, {}, {}
         claimed_ids = list(check_specs)
         # get workers
         varMap = {}
         sqlW = f"SELECT {WorkSpec.column_names()} FROM {workTableName} "
-        sqlW += f"WHERE workerID IN ({_bind_in('wID', claimed_ids, varMap)}) "
+        sqlW += f"WHERE workerID IN ({bind_in('wID', claimed_ids, varMap)}) "
         self.execute(sqlW, varMap)
         workspec_map = {}
         for res in self.cur.fetchall():
@@ -97,7 +107,7 @@ class WorkerCheckModule(BaseModule):
         # get associated PandaIDs
         varMap = {}
         sqlP = f"SELECT workerID,PandaID FROM {jobWorkerTableName} "
-        sqlP += f"WHERE workerID IN ({_bind_in('wID', claimed_ids, varMap)}) "
+        sqlP += f"WHERE workerID IN ({bind_in('wID', claimed_ids, varMap)}) "
         self.execute(sqlP, varMap)
         for workerID, pandaID in self.cur.fetchall():
             if workerID in workspec_map:
@@ -119,10 +129,12 @@ class WorkerCheckModule(BaseModule):
         # delete schedule of workers not to check
         if to_delete:
             varMap = {}
-            sqlD = f"DELETE FROM {workerCheckTableName} WHERE workerID IN ({_bind_in('wID', to_delete, varMap)}) "
+            sqlD = f"DELETE FROM {workerCheckTableName} WHERE workerID IN ({bind_in('wID', to_delete, varMap)}) "
             self.execute(sqlD, varMap)
         self.commit()
-        tmpLog.debug(f"claimed {len(check_specs)} workers out of {len(candidates)} candidates; deleted {len(to_delete)} schedules")
+        tmpLog.debug(
+            f"claimed {len(check_specs)} workers out of {len(candidates)} candidates; {len(not_due)} no longer due; deleted {len(to_delete)} schedules"
+        )
         return lock_token, workspecs_per_queue, check_specs
 
     # release workers claimed by claim_workers_to_check, with their next schedule
@@ -150,7 +162,7 @@ class WorkerCheckModule(BaseModule):
         if to_update:
             varMap = {}
             sqlE = f"SELECT workerID,lastEventTime FROM {workerCheckTableName} "
-            sqlE += f"WHERE workerID IN ({_bind_in('wID', [item['workerID'] for item in to_update], varMap)}) FOR UPDATE "
+            sqlE += f"WHERE workerID IN ({bind_in('wID', [item['workerID'] for item in to_update], varMap)}) FOR UPDATE "
             self.execute(sqlE, varMap)
             current_event_time_map = {workerID: lastEventTime for workerID, lastEventTime in self.cur.fetchall()}
         # group workers with identical values
@@ -195,19 +207,19 @@ class WorkerCheckModule(BaseModule):
             if checkedOK:
                 sqlU += ",lastCheckTime=:lastCheckTime "
                 varMap[":lastCheckTime"] = check_start_time
-            sqlU += f"WHERE workerID IN ({_bind_in('wID', worker_ids, varMap)}) AND lockedBy=:lockedBy "
+            sqlU += f"WHERE workerID IN ({bind_in('wID', worker_ids, varMap)}) AND lockedBy=:lockedBy "
             self.execute(sqlU, varMap)
             n_updated += self.cur.rowcount
         # set check time of workers checked successfully
         checked_ids = [item["workerID"] for item in to_update if item["checkedOK"]]
         if checked_ids:
             varMap = {":checkTime": check_start_time}
-            sqlT = f"UPDATE {workTableName} SET checkTime=:checkTime WHERE workerID IN ({_bind_in('wID', checked_ids, varMap)}) "
+            sqlT = f"UPDATE {workTableName} SET checkTime=:checkTime WHERE workerID IN ({bind_in('wID', checked_ids, varMap)}) "
             self.execute(sqlT, varMap)
         # delete schedules of workers in final status
         if to_delete:
             varMap = {}
-            sqlD = f"DELETE FROM {workerCheckTableName} WHERE workerID IN ({_bind_in('wID', to_delete, varMap)}) "
+            sqlD = f"DELETE FROM {workerCheckTableName} WHERE workerID IN ({bind_in('wID', to_delete, varMap)}) "
             self.execute(sqlD, varMap)
         self.commit()
         if n_updated < len(to_update):
@@ -280,7 +292,7 @@ class WorkerCheckModule(BaseModule):
         # get non-final workers without schedule
         varMap = {":mapType": WorkSpec.MT_MultiWorkers}
         sqlM = f"SELECT w.workerID,w.modificationTime FROM {workTableName} w "
-        sqlM += f"WHERE w.status IN ({_bind_in('st', _non_final_statuses, varMap)}) "
+        sqlM += f"WHERE w.status IN ({bind_in('st', _non_final_statuses, varMap)}) "
         sqlM += "AND (w.mapType IS NULL OR w.mapType<>:mapType) "
         sqlM += f"AND NOT EXISTS (SELECT 1 FROM {workerCheckTableName} c WHERE c.workerID=w.workerID) "
         self.execute(sqlM, varMap)
@@ -312,7 +324,7 @@ class WorkerCheckModule(BaseModule):
         varMap = {":mapType": WorkSpec.MT_MultiWorkers}
         sqlD = f"DELETE FROM {workerCheckTableName} WHERE NOT EXISTS "
         sqlD += f"(SELECT 1 FROM {workTableName} w WHERE w.workerID={workerCheckTableName}.workerID "
-        sqlD += f"AND w.status IN ({_bind_in('st', _non_final_statuses, varMap)}) "
+        sqlD += f"AND w.status IN ({bind_in('st', _non_final_statuses, varMap)}) "
         sqlD += "AND (w.mapType IS NULL OR w.mapType<>:mapType)) "
         self.execute(sqlD, varMap)
         retVal["n_deleted"] = self.cur.rowcount
@@ -331,7 +343,7 @@ class WorkerCheckModule(BaseModule):
         # count active workers not checked for long
         varMap = {":mapType": WorkSpec.MT_MultiWorkers, ":staleLimit": timeNow - datetime.timedelta(seconds=stale_age)}
         sqlS = f"SELECT COUNT(*) FROM {workTableName} "
-        sqlS += f"WHERE status IN ({_bind_in('st', _active_statuses, varMap)}) "
+        sqlS += f"WHERE status IN ({bind_in('st', _active_statuses, varMap)}) "
         sqlS += "AND (mapType IS NULL OR mapType<>:mapType) AND checkTime<:staleLimit "
         self.execute(sqlS, varMap)
         (retVal["n_stale"],) = self.cur.fetchone()
