@@ -673,7 +673,14 @@ class Monitor(AgentBase):
                             and timeNow - workSpec.checkTime > datetime.timedelta(seconds=checkTimeout)
                         ):
                             if getattr(mon_core, "preserveUnknownWorkers", False) and getattr(workSpec, "nativeStatus", None) == "unknown":
-                                if workSpec.killTime is not None and workSpec.killTime <= timeNow:
+                                # The worker may be the FIFO's stored copy, which a kill ordered after it was
+                                # enqueued (by this monitor, the sweeper or a PanDA kill command) never reaches,
+                                # so the kill order is read from the database.
+                                kill_time = workSpec.killTime
+                                db_work_spec = self.dbProxy.get_worker_with_id(workerID)
+                                if db_work_spec is not None:
+                                    kill_time = db_work_spec.killTime
+                                if kill_time is not None and kill_time <= timeNow:
                                     # Harvester has already ordered the kill, so the scheduler's silence ends the worker
                                     tmp_log.debug(f"end workerID={workerID}: killed by Harvester and its batch job no longer in the scheduler")
                                     newStatus = WorkSpec.ST_cancelled
