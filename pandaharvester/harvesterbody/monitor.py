@@ -1,25 +1,174 @@
-import collections
 import datetime
 import itertools
 import random
 import time
+import types
 
 from pandaharvester.harvesterbody.agent_base import AgentBase
 from pandaharvester.harvesterconfig import harvester_config
 from pandaharvester.harvestercore import core_utils
 from pandaharvester.harvestercore.db_proxy_pool import DBProxyPool as DBProxy
-from pandaharvester.harvestercore.fifos import MonitorEventFIFO, MonitorFIFO
 from pandaharvester.harvestercore.pilot_errors import PilotErrors
 from pandaharvester.harvestercore.plugin_factory import PluginFactory
 from pandaharvester.harvestercore.work_spec import WorkSpec
+from pandaharvester.harvestercore.worker_check_spec import WorkerCheckSpec
 from pandaharvester.harvestermisc.apfmon import Apfmon
 
 # logger
 _logger = core_utils.setup_logger("monitor")
 
+# worker statuses to check
+_active_statuses = (WorkSpec.ST_submitted, WorkSpec.ST_running, WorkSpec.ST_idle)
 
-# propagate important checkpoints to panda
+# monitored statuses of workers ended on the resource
+_final_mon_statuses = (WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled)
+
+# number of workers sharing the same random jitter, so that they are released with one statement
+_jitter_group_size = 50
+
+# process lock names
+_event_lock_name = "monitor_event_deliverer"
+_reconcile_lock_name = "monitor_reconciler"
+
+# max age in sec of the worker target cache of a target host since its last refresh, before deleting it
+_target_cache_max_age = 86400
+
+# cache keys of the time of the last successful event delivery
+_event_delivery_cache_keys = ("_monitor_event_last_delivery", "_universal")
+
+# obsolete monitor parameters, mostly removed with the fifo, to warn about
+_removed_params = (
+    "fifoEnable",
+    "fifoSleepTimeMilli",
+    "fifoCheckInterval",
+    "fifoCheckDuration",
+    "fifoForceEnqueueInterval",
+    "fifoMaxWorkersToPopulate",
+    "fifoMaxWorkersPerChunk",
+    "fifoProtectiveDequeue",
+    "fifoModule",
+    "fifoClass",
+    "eventBasedCheckMaxEvents",
+    "eventBasedEventLifetime",
+    "eventBasedRemoveMaxEvents",
+)
+
+# monitor parameters renamed, as (old, new)
+_renamed_params = (
+    ("fifoMaxCheckInterval", "maxCheckInterval"),
+    ("fifoMaxPreemptInterval", "postProcessPriorityInterval"),
+    ("sleepTime", "idleSleepTime"),
+)
+
+
+def get_schedule_config():
+    """
+    Get parameters of the worker check schedule from the monitor section of harvester configuration.
+    Return (config, deprecation_messages); config is a namespace.
+    """
+    mc = harvester_config.monitor
+    messages = []
+    # renamed parameters
+    for old_name, new_name in _renamed_params:
+        if hasattr(mc, old_name):
+            if hasattr(mc, new_name):
+                messages.append(f"monitor.{old_name} is deprecated and ignored since monitor.{new_name} is set")
+            else:
+                messages.append(f"monitor.{old_name} is deprecated; used as monitor.{new_name}. Please rename it")
+    # check interval; the fifo check interval was the effective one when fifo was enabled
+    check_interval = mc.checkInterval
+    used_params = set()
+    if getattr(mc, "fifoEnable", False) and hasattr(mc, "fifoCheckInterval"):
+        check_interval = mc.fifoCheckInterval
+        used_params.add("fifoCheckInterval")
+        messages.append(
+            f"monitor.fifoCheckInterval is deprecated; used as monitor.checkInterval={check_interval} since monitor.fifoEnable=True. "
+            "Please set monitor.checkInterval instead"
+        )
+    # removed parameters
+    for name in _removed_params:
+        if hasattr(mc, name) and name not in used_params:
+            messages.append(f"monitor.{name} is obsolete and ignored")
+    if hasattr(harvester_config, "fifo"):
+        messages.append("[fifo] section is obsolete and ignored")
+    config = types.SimpleNamespace()
+    # fractions of the interval to randomize check time; first check within +-firstCheckJitter, next checks within +checkJitter
+    config.first_check_jitter = max(getattr(mc, "firstCheckJitter", 0.1), 0)
+    config.check_jitter = max(getattr(mc, "checkJitter", 0), 0)
+    config.check_interval = check_interval
+    config.max_check_interval = getattr(mc, "maxCheckInterval", getattr(mc, "fifoMaxCheckInterval", 0))
+    # check interval of queues without their own, capped by maxCheckInterval
+    config.default_check_interval = cap_check_interval(config, check_interval)
+    config.check_retry_interval = getattr(mc, "checkRetryInterval", min(300, check_interval))
+    config.lock_interval = mc.lockInterval
+    config.max_workers = mc.maxWorkers
+    config.check_timeout = getattr(mc, "checkTimeout", None)
+    config.worker_queue_time_limit = getattr(mc, "workerQueueTimeLimit", 172800)
+    config.post_process_timeout = getattr(mc, "postProcessTimeout", 0)
+    config.worker_max_lifetime_hours = getattr(mc, "workerMaxLifetimeHours", 720)
+    config.idle_sleep_time = getattr(mc, "idleSleepTime", getattr(mc, "sleepTime", 10))
+    config.idle_log_interval = getattr(mc, "idleLogInterval", 300)
+    config.reconcile_interval = getattr(mc, "reconcileInterval", 600)
+    config.stale_check_age = getattr(mc, "staleCheckAge", 3 * check_interval)
+    config.postproc_priority_interval = getattr(mc, "postProcessPriorityInterval", getattr(mc, "fifoMaxPreemptInterval", 60))
+    config.event_based_enable = getattr(mc, "eventBasedEnable", False)
+    config.event_check_interval = getattr(mc, "eventBasedCheckInterval", 300)
+    config.event_time_window = getattr(mc, "eventBasedTimeWindow", 450)
+    config.event_max_time_window = max(getattr(mc, "eventBasedMaxTimeWindow", 3600), config.event_time_window)
+    # delay of the first check of a new worker of queues without their own check interval
+    config.first_check_delay = get_first_check_delay(config, config.default_check_interval)
+    # how far in the future a schedule can be; beyond is regarded as wrong and made due now by reconcile
+    if config.max_check_interval > 0:
+        config.max_schedule_ahead = (1 + max(config.first_check_jitter, config.check_jitter)) * max(config.max_check_interval, config.check_retry_interval)
+    else:
+        config.max_schedule_ahead = 86400
+    return config, messages
+
+
+def cap_check_interval(config, check_interval):
+    """
+    Cap a check interval by maxCheckInterval of the schedule config.
+    """
+    if config.max_check_interval > 0:
+        return min(check_interval, config.max_check_interval)
+    return check_interval
+
+
+def get_first_check_delay(config, check_interval):
+    """
+    Get the delay of the first check of a new worker from its capped check interval; shorter with event-based check.
+    """
+    if config.event_based_enable:
+        return min(config.event_check_interval, check_interval)
+    return check_interval
+
+
+def make_check_result(work_spec, status, diag_message="", n_jobs_to_refill=None):
+    """
+    Make the check result of a worker, in the format of check_workers
+    """
+    return {
+        "oldStatus": work_spec.status,
+        "newStatus": status,
+        "monStatus": status,
+        "workAttributes": None,
+        "filesToStageOut": [],
+        "eventsRequestParams": {},
+        "eventsToUpdate": [],
+        "diagMessage": diag_message,
+        "pandaIDs": [],
+        "nJobsToReFill": n_jobs_to_refill,
+        "isChecked": True,
+    }
+
+
+# check workers and update their status
 class Monitor(AgentBase):
+    # whether reconcile ran in this process, shared by all monitor agents
+    reconciledInProcess = False
+    # time of the last cleanup of the worker target cache in this process
+    lastTargetCacheCleanupTimestamp = 0
+
     # constructor
     def __init__(self, queue_config_mapper, single_mode=False):
         tmp_log = self.make_logger(_logger, method_name="__init__")
@@ -27,28 +176,20 @@ class Monitor(AgentBase):
         self.queueConfigMapper = queue_config_mapper
         self.dbProxy = DBProxy()
         self.pluginFactory = PluginFactory()
-        self.startTimestamp = time.time()
-        try:
-            self.monitor_fifo = MonitorFIFO()
-        except Exception:
-            tmp_log.error("failed to launch monitor-fifo")
-            core_utils.dump_error_message(tmp_log)
-        if self.monitor_fifo.enabled:
-            try:
-                self.monitor_event_fifo = MonitorEventFIFO()
-            except Exception:
-                tmp_log.error("failed to launch monitor-event-fifo")
-                core_utils.dump_error_message(tmp_log)
-        else:
-            self.monitor_event_fifo = None
         self.apfmon = Apfmon(self.queueConfigMapper)
+        # schedule parameters
+        self.config, deprecation_messages = get_schedule_config()
+        for message in deprecation_messages:
+            tmp_log.warning(message)
+        # queues already warned about deprecated plugin parameters
+        self.deprecationWarnedQueues = set()
+        # plugins for event-based check
         self.eventBasedMonCoreList = []
-        if getattr(harvester_config.monitor, "eventBasedEnable", False):
+        if self.config.event_based_enable:
             for pluginConf in harvester_config.monitor.eventBasedPlugins:
-                pluginFactory = PluginFactory()
-                plugin_key = pluginFactory.get_plugin_key(pluginConf)
+                plugin_key = self.pluginFactory.get_plugin_key(pluginConf)
                 try:
-                    self.eventBasedMonCoreList.append(pluginFactory.get_plugin(pluginConf))
+                    self.eventBasedMonCoreList.append(self.pluginFactory.get_plugin(pluginConf))
                 except Exception:
                     tmp_log.error(f"failed to launch event-based-monitor plugin of {plugin_key}")
                     core_utils.dump_error_message(tmp_log)
@@ -66,536 +207,344 @@ class Monitor(AgentBase):
                 mainLog.error(f"failed to launch messenger plugin for {queueName}")
                 core_utils.dump_error_message(mainLog)
         # main
-        fifoSleepTimeMilli = getattr(harvester_config.monitor, "fifoSleepTimeMilli", 5000)
-        fifoCheckDuration = getattr(harvester_config.monitor, "fifoCheckDuration", 30)
-        fifoMaxWorkersPerChunk = getattr(harvester_config.monitor, "fifoMaxWorkersPerChunk", 500)
-        fifoProtectiveDequeue = getattr(harvester_config.monitor, "fifoProtectiveDequeue", True)
-        eventBasedCheckInterval = getattr(harvester_config.monitor, "eventBasedCheckInterval", 300)
-        eventBasedTimeWindow = getattr(harvester_config.monitor, "eventBasedTimeWindow", 450)
-        eventBasedCheckMaxEvents = getattr(harvester_config.monitor, "eventBasedCheckMaxEvents", 500)
-        eventBasedEventLifetime = getattr(harvester_config.monitor, "eventBasedEventLifetime", 1800)
-        eventBasedRemoveMaxEvents = getattr(harvester_config.monitor, "eventBasedRemoveMaxEvents", 2000)
-        last_DB_cycle_timestamp = 0
+        last_reconcile_timestamp = 0
         last_event_delivery_timestamp = 0
-        last_event_digest_timestamp = 0
-        last_event_dispose_timestamp = 0
-        monitor_fifo = self.monitor_fifo
-        sleepTime = (fifoSleepTimeMilli / 1000.0) if monitor_fifo.enabled else harvester_config.monitor.sleepTime
-        adjusted_sleepTime = sleepTime
-        if monitor_fifo.enabled:
-            monitor_fifo.restore()
+        # consecutive cycles without worker to check, logged only once in a while
+        n_idle_cycles = 0
+        last_idle_log_timestamp = 0
         while True:
             sw_main = core_utils.get_stopwatch()
-            mainLog.debug("start a monitor cycle")
-            if time.time() >= last_DB_cycle_timestamp + harvester_config.monitor.sleepTime and not (monitor_fifo.enabled and self.singleMode):
-                # run with workers from DB
-                sw_db = core_utils.get_stopwatch()
-                mainLog.debug("starting run with DB")
-                mainLog.debug("getting workers to monitor")
-                workSpecsPerQueue = self.dbProxy.get_workers_to_update(
-                    harvester_config.monitor.maxWorkers, harvester_config.monitor.checkInterval, harvester_config.monitor.lockInterval, lockedBy
-                )
-                mainLog.debug(f"got {len(workSpecsPerQueue)} queues")
-                # loop over all workers
-                for queueName, configIdWorkSpecs in workSpecsPerQueue.items():
-                    for configID, workSpecsList in configIdWorkSpecs.items():
-                        try:
-                            retVal = self.monitor_agent_core(lockedBy, queueName, workSpecsList, config_id=configID, check_source="DB")
-                        except Exception as e:
-                            mainLog.error(f"monitor_agent_core excepted with {e}")
-                            retVal = None  # skip the loop
-
-                        if monitor_fifo.enabled and retVal is not None:
-                            workSpecsToEnqueue, workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval = retVal
-                            if workSpecsToEnqueue:
-                                mainLog.debug("putting workers to FIFO")
-                                try:
-                                    score = fifoCheckInterval + timeNow_timestamp
-                                    monitor_fifo.put((queueName, workSpecsToEnqueue), score)
-                                    mainLog.info(f"put workers of {queueName} to FIFO with score {score}")
-                                except Exception as errStr:
-                                    mainLog.error(f"failed to put object from FIFO: {errStr}")
-                            if workSpecsToEnqueueToHead:
-                                mainLog.debug("putting workers to FIFO head")
-                                try:
-                                    score = fifoCheckInterval - timeNow_timestamp
-                                    monitor_fifo.put((queueName, workSpecsToEnqueueToHead), score)
-                                    mainLog.info(f"put workers of {queueName} to FIFO with score {score}")
-                                except Exception as errStr:
-                                    mainLog.error(f"failed to put object from FIFO head: {errStr}")
-                last_DB_cycle_timestamp = time.time()
-                if sw_db.get_elapsed_time_in_sec() > harvester_config.monitor.lockInterval:
-                    mainLog.warning("a single DB cycle was longer than lockInterval " + sw_db.get_elapsed_time())
+            # make the schedule consistent with workers; one agent at a time
+            if time.time() >= last_reconcile_timestamp + self.config.reconcile_interval:
+                last_reconcile_timestamp = time.time()
+                if self.dbProxy.get_process_lock(_reconcile_lock_name, lockedBy, self.config.reconcile_interval):
+                    self.reconcile_schedule()
                 else:
-                    mainLog.debug("done a DB cycle" + sw_db.get_elapsed_time())
-                mainLog.debug("ended run with DB")
-            elif monitor_fifo.enabled:
-                # with FIFO
-                sw = core_utils.get_stopwatch()
-                to_run_fifo_check = True
-                n_loops = 0
-                n_loops_hit = 0
-                last_fifo_cycle_timestamp = time.time()
-                to_break = False
-                obj_dequeued_id_list = []
-                obj_to_enqueue_dict = collections.defaultdict(lambda: [[], 0, 0])
-                obj_to_enqueue_to_head_dict = collections.defaultdict(lambda: [[], 0, 0])
-                remaining_obj_to_enqueue_dict = {}
-                remaining_obj_to_enqueue_to_head_dict = {}
-                n_chunk_peeked_stat, sum_overhead_time_stat = 0, 0.0
-                # go get workers
-                if self.monitor_event_fifo.enabled:
-                    # run with workers reported from plugin (event-based check)
-                    to_deliver = time.time() >= last_event_delivery_timestamp + eventBasedCheckInterval
-                    to_digest = time.time() >= last_event_digest_timestamp + eventBasedCheckInterval / 4
-                    to_dispose = time.time() >= last_event_dispose_timestamp + eventBasedCheckInterval / 2
-                    if to_deliver:
-                        # deliver events of worker update
-                        got_lock = self.dbProxy.get_process_lock("monitor_event_deliverer", lockedBy, eventBasedCheckInterval)
-                        if got_lock:
-                            self.monitor_event_deliverer(time_window=eventBasedTimeWindow)
-                        else:
-                            mainLog.debug("did not get lock. Skip monitor_event_deliverer")
-                        last_event_delivery_timestamp = time.time()
-                    if to_digest:
-                        # digest events of worker update
-                        to_run_fifo_check = False
-                        retMap = self.monitor_event_digester(locked_by=lockedBy, max_events=eventBasedCheckMaxEvents)
-                        for qc_key, retVal in retMap.items():
-                            workSpecsToEnqueue, workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval = retVal
-                            # only enqueue postprocessing workers to FIFO
-                            obj_to_enqueue_to_head_dict[qc_key][0].extend(workSpecsToEnqueueToHead)
-                            obj_to_enqueue_to_head_dict[qc_key][1] = max(obj_to_enqueue_to_head_dict[qc_key][1], timeNow_timestamp)
-                            obj_to_enqueue_to_head_dict[qc_key][2] = max(obj_to_enqueue_to_head_dict[qc_key][2], fifoCheckInterval)
-                        last_event_digest_timestamp = time.time()
-                    if to_dispose:
-                        # dispose of outdated events of worker update
-                        self.monitor_event_disposer(event_lifetime=eventBasedEventLifetime, max_events=eventBasedRemoveMaxEvents)
-                        last_event_dispose_timestamp = time.time()
-                if to_run_fifo_check:
-                    # run with workers from FIFO
-                    while time.time() < last_fifo_cycle_timestamp + fifoCheckDuration:
-                        sw.reset()
-                        n_loops += 1
-                        try:
-                            retVal, overhead_time = monitor_fifo.to_check_workers()
-                        except Exception as e:
-                            mainLog.error(f"failed to check workers from FIFO: {e}")
-                        if overhead_time is not None:
-                            n_chunk_peeked_stat += 1
-                            sum_overhead_time_stat += overhead_time
-                        if retVal:
-                            # check fifo size
-                            try:
-                                fifo_size = monitor_fifo.size()
-                                mainLog.debug(f"FIFO size is {fifo_size}")
-                            except Exception as e:
-                                mainLog.error(f"failed to get size of FIFO: {e}")
-                                time.sleep(2)
-                                continue
-                            mainLog.debug("starting run with FIFO")
-                            try:
-                                obj_gotten = monitor_fifo.get(timeout=1, protective=fifoProtectiveDequeue)
-                            except Exception as errStr:
-                                mainLog.error(f"failed to get object from FIFO: {errStr}")
-                                time.sleep(2)
-                                continue
-                            else:
-                                if obj_gotten is not None:
-                                    sw_fifo = core_utils.get_stopwatch()
-                                    if fifoProtectiveDequeue:
-                                        obj_dequeued_id_list.append(obj_gotten.id)
-                                    queueName, workSpecsList = obj_gotten.item
-                                    mainLog.debug(f"got a chunk of {len(workSpecsList)} workers of {queueName} from FIFO" + sw.get_elapsed_time())
-                                    sw.reset()
-                                    configID = None
-                                    for workSpecs in workSpecsList:
-                                        if configID is None and len(workSpecs) > 0:
-                                            configID = workSpecs[0].configID
-                                        for workSpec in workSpecs:
-                                            if workSpec.pandaid_list is None:
-                                                _jobspec_list = workSpec.get_jobspec_list()
-                                                if _jobspec_list is not None:
-                                                    workSpec.pandaid_list = [j.PandaID for j in workSpec.get_jobspec_list()]
-                                                else:
-                                                    workSpec.pandaid_list = []
-                                                workSpec.force_update("pandaid_list")
-                                    try:
-                                        retVal = self.monitor_agent_core(
-                                            lockedBy, queueName, workSpecsList, from_fifo=True, config_id=configID, check_source="FIFO"
-                                        )
-                                    except Exception as e:
-                                        mainLog.error(f"monitor_agent_core excepted with {e}")
-                                        retVal = None  # skip the loop
-
-                                    if retVal is not None:
-                                        workSpecsToEnqueue, workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval = retVal
-                                        qc_key = (queueName, configID)
-                                        try:
-                                            if len(obj_to_enqueue_dict[qc_key][0]) + len(workSpecsToEnqueue) <= fifoMaxWorkersPerChunk:
-                                                obj_to_enqueue_dict[qc_key][0].extend(workSpecsToEnqueue)
-                                                obj_to_enqueue_dict[qc_key][1] = max(obj_to_enqueue_dict[qc_key][1], timeNow_timestamp)
-                                                obj_to_enqueue_dict[qc_key][2] = max(obj_to_enqueue_dict[qc_key][2], fifoCheckInterval)
-                                            else:
-                                                to_break = True
-                                                remaining_obj_to_enqueue_dict[qc_key] = [workSpecsToEnqueue, timeNow_timestamp, fifoCheckInterval]
-                                        except Exception as errStr:
-                                            mainLog.error(f"failed to gather workers for FIFO: {errStr}")
-                                            to_break = True
-                                        try:
-                                            if len(obj_to_enqueue_to_head_dict[qc_key][0]) + len(workSpecsToEnqueueToHead) <= fifoMaxWorkersPerChunk:
-                                                obj_to_enqueue_to_head_dict[qc_key][0].extend(workSpecsToEnqueueToHead)
-                                                obj_to_enqueue_to_head_dict[qc_key][1] = max(obj_to_enqueue_to_head_dict[qc_key][1], timeNow_timestamp)
-                                                obj_to_enqueue_to_head_dict[qc_key][2] = max(obj_to_enqueue_to_head_dict[qc_key][2], fifoCheckInterval)
-                                            else:
-                                                to_break = True
-                                                remaining_obj_to_enqueue_to_head_dict[qc_key] = [workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval]
-                                        except Exception as errStr:
-                                            mainLog.error(f"failed to gather workers for FIFO head: {errStr}")
-                                            to_break = True
-                                        mainLog.debug(f"checked {len(workSpecsList)} workers from FIFO" + sw.get_elapsed_time())
-                                    else:
-                                        mainLog.debug("monitor_agent_core returned None. Skipped putting to FIFO")
-                                    if sw_fifo.get_elapsed_time_in_sec() > harvester_config.monitor.lockInterval:
-                                        mainLog.warning("a single FIFO cycle was longer than lockInterval " + sw_fifo.get_elapsed_time())
-                                    else:
-                                        mainLog.debug("done a FIFO cycle" + sw_fifo.get_elapsed_time())
-                                        n_loops_hit += 1
-                                    if to_break:
-                                        break
-                                else:
-                                    mainLog.debug("got nothing in FIFO")
-                        else:
-                            mainLog.debug("workers in FIFO too young to check. Skipped")
-                            if self.singleMode:
-                                break
-                            if overhead_time is not None:
-                                time.sleep(max(-overhead_time * random.uniform(0.1, 1), adjusted_sleepTime))
-                            else:
-                                time.sleep(max(fifoCheckDuration * random.uniform(0.1, 1), adjusted_sleepTime))
-                    mainLog.debug(f"run {n_loops} loops, including {n_loops_hit} FIFO cycles")
-                # enqueue to fifo
-                sw.reset()
-                n_chunk_put = 0
-                mainLog.debug("putting worker chunks to FIFO")
-                for _dct in (obj_to_enqueue_dict, remaining_obj_to_enqueue_dict):
-                    for (queueName, configID), obj_to_enqueue in _dct.items():
-                        try:
-                            workSpecsToEnqueue, timeNow_timestamp, fifoCheckInterval = obj_to_enqueue
-                            if workSpecsToEnqueue:
-                                score = fifoCheckInterval + timeNow_timestamp
-                                monitor_fifo.put((queueName, workSpecsToEnqueue), score)
-                                n_chunk_put += 1
-                                mainLog.info(f"put a chunk of {len(workSpecsToEnqueue)} workers of {queueName} to FIFO with score {score}")
-                        except Exception as errStr:
-                            mainLog.error(f"failed to put object from FIFO: {errStr}")
-                mainLog.debug("putting worker chunks to FIFO head")
-                for _dct in (obj_to_enqueue_to_head_dict, remaining_obj_to_enqueue_to_head_dict):
-                    for (queueName, configID), obj_to_enqueue_to_head in _dct.items():
-                        try:
-                            workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval = obj_to_enqueue_to_head
-                            if workSpecsToEnqueueToHead:
-                                score = fifoCheckInterval + timeNow_timestamp - 2**32
-                                monitor_fifo.put((queueName, workSpecsToEnqueueToHead), score)
-                                n_chunk_put += 1
-                                mainLog.info(f"put a chunk of {len(workSpecsToEnqueueToHead)} workers of {queueName} to FIFO with score {score}")
-                        except Exception as errStr:
-                            mainLog.error(f"failed to put object from FIFO head: {errStr}")
-                # delete protective dequeued objects
-                if fifoProtectiveDequeue and len(obj_dequeued_id_list) > 0:
-                    try:
-                        monitor_fifo.delete(ids=obj_dequeued_id_list)
-                    except Exception as e:
-                        mainLog.error(f"failed to delete object from FIFO: {e}")
-                mainLog.debug(f"put {n_chunk_put} worker chunks into FIFO" + sw.get_elapsed_time())
-                # adjust adjusted_sleepTime
-                if n_chunk_peeked_stat > 0 and sum_overhead_time_stat > sleepTime:
-                    speedup_factor = (sum_overhead_time_stat - sleepTime) / (n_chunk_peeked_stat * harvester_config.monitor.checkInterval)
-                    speedup_factor = max(speedup_factor, 0)
-                    adjusted_sleepTime = adjusted_sleepTime / (1.0 + speedup_factor)
-                elif n_chunk_peeked_stat == 0 or sum_overhead_time_stat < 0:
-                    adjusted_sleepTime = (sleepTime + adjusted_sleepTime) / 2
-                mainLog.debug(f"adjusted_sleepTime becomes {adjusted_sleepTime:.3f} sec")
-                # end run with fifo
-                mainLog.debug("ended run with FIFO")
-            # time the cycle
-            mainLog.debug("done a monitor cycle" + sw_main.get_elapsed_time())
+                    mainLog.debug("did not get lock. Skip reconcile_schedule")
+            # make workers updated on the resource due now; one agent at a time
+            if self.eventBasedMonCoreList and time.time() >= last_event_delivery_timestamp + self.config.event_check_interval:
+                last_event_delivery_timestamp = time.time()
+                if self.dbProxy.get_process_lock(_event_lock_name, lockedBy, self.config.event_check_interval):
+                    self.monitor_event_deliverer()
+                else:
+                    mainLog.debug("did not get lock. Skip monitor_event_deliverer")
+            # check due workers
+            n_claimed = self.check_due_workers(lockedBy)
+            if n_claimed > 0:
+                n_idle_cycles = 0
+                mainLog.debug("done a monitor cycle" + sw_main.get_elapsed_time())
+            else:
+                n_idle_cycles += 1
+                if n_idle_cycles == 1 or time.time() >= last_idle_log_timestamp + self.config.idle_log_interval:
+                    last_idle_log_timestamp = time.time()
+                    mainLog.debug(
+                        f"no worker to check in {n_idle_cycles} consecutive cycles; logged at most every {self.config.idle_log_interval} sec while idle"
+                    )
+            # go on at once while there can be more due workers
+            if n_claimed >= self.config.max_workers:
+                sleep_time = 0
+            else:
+                sleep_time = self.config.idle_sleep_time
             # check if being terminated
-            if self.terminated(adjusted_sleepTime):
+            if self.terminated(sleep_time):
                 mainLog.debug("terminated")
                 return
 
-    # core of monitor agent to check workers in workSpecsList of queueName
-    def monitor_agent_core(self, lockedBy, queueName, workSpecsList, from_fifo=False, config_id=None, check_source=None):
-        tmpQueLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName}", method_name="run")
-        # check queue
-        if not self.queueConfigMapper.has_queue(queueName, config_id):
-            tmpQueLog.error("config not found")
-            return None
-        # get queue
-        queueConfig = self.queueConfigMapper.get_queue(queueName, config_id)
-        # get plugins
-        monCore = self.pluginFactory.get_plugin(queueConfig.monitor)
-        messenger = self.pluginFactory.get_plugin(queueConfig.messenger)
-        # workspec chunk of active workers
-        workSpecsToEnqueue_dict = {}
-        workSpecsToEnqueueToHead_dict = {}
-        timeNow_timestamp = time.time()
-        # get fifoCheckInterval for PQ and other fifo attributes
-        try:
-            fifoCheckInterval = monCore.fifoCheckInterval
-        except Exception:
-            if hasattr(harvester_config.monitor, "fifoCheckInterval"):
-                fifoCheckInterval = harvester_config.monitor.fifoCheckInterval
-            else:
-                fifoCheckInterval = harvester_config.monitor.checkInterval
-        # fifoMaxCheckInterval caps the interval, also for workers whose queue configuration predates a change
-        fifoMaxCheckInterval = getattr(harvester_config.monitor, "fifoMaxCheckInterval", 0)
-        if fifoMaxCheckInterval > 0:
-            fifoCheckInterval = min(fifoCheckInterval, fifoMaxCheckInterval)
-        try:
-            forceEnqueueInterval = harvester_config.monitor.fifoForceEnqueueInterval
-        except AttributeError:
-            forceEnqueueInterval = 3600
-        try:
-            fifoMaxPreemptInterval = harvester_config.monitor.fifoMaxPreemptInterval
-        except AttributeError:
-            fifoMaxPreemptInterval = 60
-        # check workers
-        allWorkers = [item for sublist in workSpecsList for item in sublist]
-        tmpQueLog.debug(f"checking {len(allWorkers)} workers")
-        tmpStat, tmpRetMap = self.check_workers(monCore, messenger, allWorkers, queueConfig, tmpQueLog, from_fifo)
-        if tmpStat:
-            # loop over all worker chunks
-            tmpQueLog.debug("update jobs and workers")
-            iWorker = 0
-            for workSpecs in workSpecsList:
-                jobSpecs = None
-                pandaIDsList = []
-                eventsToUpdateList = []
-                filesToStageOutList = dict()
-                isCheckedList = []
-                mapType = workSpecs[0].mapType
-                # loop over workSpecs
-                for workSpec in workSpecs:
-                    tmpLog = self.make_logger(_logger, f"id={lockedBy} workerID={workSpec.workerID} from={check_source}", method_name="run")
-                    tmpOut = tmpRetMap[workSpec.workerID]
-                    oldStatus = tmpOut["oldStatus"]
-                    newStatus = tmpOut["newStatus"]
-                    monStatus = tmpOut["monStatus"]
-                    diagMessage = tmpOut["diagMessage"]
-                    workAttributes = tmpOut["workAttributes"]
-                    eventsToUpdate = tmpOut["eventsToUpdate"]
-                    filesToStageOut = tmpOut["filesToStageOut"]
-                    eventsRequestParams = tmpOut["eventsRequestParams"]
-                    nJobsToReFill = tmpOut["nJobsToReFill"]
-                    pandaIDs = tmpOut["pandaIDs"]
-                    isChecked = tmpOut["isChecked"]
-                    tmpStr = "newStatus={0} monitoredStatus={1} diag={2} "
-                    tmpStr += "postProcessed={3} files={4}"
-                    tmpLog.debug(tmpStr.format(newStatus, monStatus, diagMessage, workSpec.is_post_processed(), str(filesToStageOut)))
-                    iWorker += 1
-                    # check status
-                    if newStatus not in WorkSpec.ST_LIST:
-                        tmpLog.error(f"unknown status={newStatus}")
-                        return
-                    # update worker
-                    workSpec.set_status(newStatus)
-                    workSpec.set_work_attributes(workAttributes)
-                    workSpec.set_dialog_message(diagMessage)
-                    if isChecked:
-                        workSpec.checkTime = core_utils.naive_utcnow()
-                    isCheckedList.append(isChecked)
-                    if monStatus == WorkSpec.ST_failed:
-                        if not workSpec.has_pilot_error() and workSpec.errorCode is None:
-                            workSpec.set_pilot_error(PilotErrors.GENERALERROR, diagMessage)
-                    elif monStatus == WorkSpec.ST_cancelled:
-                        if not workSpec.has_pilot_error() and workSpec.errorCode is None:
-                            workSpec.set_pilot_error(PilotErrors.PANDAKILL, diagMessage)
-                    if monStatus in [WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled]:
-                        workSpec.set_work_params({"finalMonStatus": monStatus})
-                    # request events
-                    if eventsRequestParams != {}:
-                        workSpec.eventsRequest = WorkSpec.EV_requestEvents
-                        workSpec.eventsRequestParams = eventsRequestParams
-                    # jobs to refill
-                    if nJobsToReFill is not None:
-                        workSpec.nJobsToReFill = nJobsToReFill
-                    # get associated jobs for the worker chunk
-                    if workSpec.hasJob == 1 and jobSpecs is None:
-                        jobSpecs = self.dbProxy.get_jobs_with_worker_id(workSpec.workerID, None, only_running=True, slim=True)
-                    # pandaIDs for push
-                    pandaIDsList.append(pandaIDs)
-                    if len(eventsToUpdate) > 0:
-                        eventsToUpdateList.append(eventsToUpdate)
-                    if len(filesToStageOut) > 0:
-                        filesToStageOutList[workSpec.workerID] = filesToStageOut
-                    # apfmon status update
-                    if newStatus != oldStatus:
-                        tmpQueLog.debug(f"newStatus: {newStatus} monStatus: {monStatus} oldStatus: {oldStatus} workSpecStatus: {workSpec.status}")
-                        self.apfmon.update_worker(workSpec, monStatus)
+    # get check interval of workers of a queue
+    def get_check_interval(self, mon_core, queue_name, tmp_log):
+        check_interval = getattr(mon_core, "checkInterval", None)
+        if check_interval is None:
+            check_interval = getattr(mon_core, "fifoCheckInterval", None)
+            if check_interval is not None and queue_name not in self.deprecationWarnedQueues:
+                self.deprecationWarnedQueues.add(queue_name)
+                tmp_log.warning("monitor plugin parameter fifoCheckInterval is deprecated; used as checkInterval. Please rename it")
+        if check_interval is None:
+            return self.config.default_check_interval
+        # maxCheckInterval caps the interval, also for workers whose queue configuration predates a change
+        return cap_check_interval(self.config, check_interval)
 
-                # lock workers for fifo
-                if from_fifo:
-                    # collect some attributes to be updated when workers are locked
-                    worker_id_list = dict()
-                    for workSpec, isChecked in zip(workSpecs, isCheckedList):
-                        attrs = dict()
-                        if isChecked:
-                            attrs["checkTime"] = workSpec.checkTime
-                            workSpec.force_not_update("checkTime")
-                        if workSpec.has_updated_attributes():
-                            attrs["lockedBy"] = lockedBy
-                            workSpec.lockedBy = lockedBy
-                            workSpec.force_not_update("lockedBy")
-                        else:
-                            attrs["lockedBy"] = None
-                        worker_id_list[workSpec.workerID] = attrs
-                    temRetLockWorker = self.dbProxy.lock_workers(worker_id_list, harvester_config.monitor.lockInterval)
-                    # skip if not locked
-                    if not temRetLockWorker:
-                        continue
-                # update jobs and workers
-                if jobSpecs is not None and len(jobSpecs) > 0:
-                    tmpQueLog.debug(f"updating {len(jobSpecs)} jobs with {len(workSpecs)} workers")
-                    core_utils.update_job_attributes_with_workers(mapType, jobSpecs, workSpecs, filesToStageOutList, eventsToUpdateList)
-                # update local database
-                tmpRet = self.dbProxy.update_jobs_workers(jobSpecs, workSpecs, lockedBy, pandaIDsList)
-                if not tmpRet:
-                    for workSpec in workSpecs:
-                        tmpLog = self.make_logger(_logger, f"id={lockedBy} workerID={workSpec.workerID}", method_name="run")
-                        if from_fifo:
-                            tmpLog.info("failed to update the DB. Maybe locked by other thread running with DB")
-                        else:
-                            if workSpec.status in [WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled, WorkSpec.ST_missed]:
-                                tmpLog.info("worker already in final status. Skipped")
-                            else:
-                                tmpLog.error("failed to update the DB. lockInterval may be too short")
-                else:
-                    if jobSpecs is not None:
-                        for jobSpec in jobSpecs:
-                            tmpLog = self.make_logger(_logger, f"id={lockedBy} PandaID={jobSpec.PandaID}", method_name="run")
-                            tmpLog.debug(
-                                f"new status={jobSpec.status} subStatus={jobSpec.subStatus} status_in_metadata={jobSpec.get_job_status_from_attributes()}"
-                            )
-                # send ACK to workers for events and files
-                if len(eventsToUpdateList) > 0 or len(filesToStageOutList) > 0:
-                    for workSpec in workSpecs:
-                        try:
-                            messenger.acknowledge_events_files(workSpec)
-                        except Exception:
-                            core_utils.dump_error_message(tmpQueLog)
-                            tmpQueLog.error(f"failed to send ACK to workerID={workSpec.workerID}")
-                # active workers for fifo
-                if self.monitor_fifo.enabled and workSpecs:
-                    workSpec = workSpecs[0]
-                    tmpOut = tmpRetMap[workSpec.workerID]
-                    newStatus = tmpOut["newStatus"]
-                    monStatus = tmpOut["monStatus"]
-                    if (
-                        newStatus in [WorkSpec.ST_submitted, WorkSpec.ST_running, WorkSpec.ST_idle]
-                        and workSpec.mapType != WorkSpec.MT_MultiWorkers
-                        and workSpec.workAttributes is not None
-                    ):
-                        timeNow = core_utils.naive_utcnow()
-                        timeNow_timestamp = time.time()
-                        # get lastCheckAt
-                        _bool, lastCheckAt = workSpec.get_work_params("lastCheckAt")
-                        try:
-                            last_check_period = timeNow_timestamp - lastCheckAt
-                        except TypeError:
-                            last_check_period = forceEnqueueInterval + 1.0
-                        # get lastForceEnqueueAt
-                        _bool, lastForceEnqueueAt = workSpec.get_work_params("lastForceEnqueueAt")
-                        if not (_bool and lastForceEnqueueAt is not None):
-                            lastForceEnqueueAt = 0
-                        # notification
-                        intolerable_delay = max(forceEnqueueInterval * 2, harvester_config.monitor.checkInterval * 4)
-                        if (
-                            _bool
-                            and lastCheckAt is not None
-                            and last_check_period > harvester_config.monitor.checkInterval
-                            and timeNow_timestamp - harvester_config.monitor.checkInterval > self.startTimestamp
-                        ):
-                            if last_check_period > intolerable_delay:
-                                tmpQueLog.error(
-                                    "last check period of workerID={0} is {1} sec, intolerably longer than monitor checkInterval. Will NOT enquque worker by force. Please check why monitor checks worker slowly".format(
-                                        workSpec.workerID, last_check_period
-                                    )
-                                )
-                            else:
-                                tmpQueLog.warning(
-                                    f"last check period of workerID={workSpec.workerID} is {last_check_period} sec, longer than monitor checkInterval"
-                                )
-                        # preparation to enqueue fifo
-                        if (from_fifo) or (
-                            not from_fifo
-                            and timeNow_timestamp - harvester_config.monitor.sleepTime > self.startTimestamp
-                            and last_check_period > forceEnqueueInterval
-                            and last_check_period < intolerable_delay
-                            and timeNow_timestamp - lastForceEnqueueAt > 86400 + forceEnqueueInterval
-                        ):
-                            if not from_fifo:
-                                # in DB cycle
-                                tmpQueLog.warning(
-                                    "last check period of workerID={0} is {1} sec, longer than monitor forceEnqueueInterval. Enqueue the worker by force".format(
-                                        workSpec.workerID, last_check_period
-                                    )
-                                )
-                                workSpec.set_work_params({"lastForceEnqueueAt": timeNow_timestamp})
-                            workSpec.set_work_params({"lastCheckAt": timeNow_timestamp})
-                            workSpec.lockedBy = None
-                            workSpec.force_update("lockedBy")
-                            if monStatus in [WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled]:
-                                # for post-processing
-                                _bool, startFifoPreemptAt = workSpec.get_work_params("startFifoPreemptAt")
-                                if not _bool or startFifoPreemptAt is None:
-                                    startFifoPreemptAt = timeNow_timestamp
-                                    workSpec.set_work_params({"startFifoPreemptAt": startFifoPreemptAt})
-                                tmpQueLog.debug(f"workerID={workSpec.workerID} , startFifoPreemptAt: {startFifoPreemptAt}")
-                                if timeNow_timestamp - startFifoPreemptAt < fifoMaxPreemptInterval:
-                                    workSpecsToEnqueueToHead_dict[workSpec.workerID] = workSpecs
-                                else:
-                                    workSpec.set_work_params({"startFifoPreemptAt": timeNow_timestamp})
-                                    workSpec.modificationTime = timeNow
-                                    workSpec.force_update("modificationTime")
-                                    workSpecsToEnqueue_dict[workSpec.workerID] = workSpecs
-                            else:
-                                workSpec.modificationTime = timeNow
-                                workSpec.force_update("modificationTime")
-                                workSpecsToEnqueue_dict[workSpec.workerID] = workSpecs
+    # make an item to release a worker with its next schedule
+    def make_release_item(self, check_spec, check_start, outcome, interval, jitter, postproc=False):
+        """
+        jitter is the random fraction of the interval added to next check time
+        outcome is one of:
+        - "final": worker in final status; delete its schedule
+        - "checked": checked successfully
+        - "failed": failed to check its status on the resource
+        - "skipped": not to check in its status
+        - "retry": not checked due to a problem in harvester
+        postproc is True when the worker ended on the resource or was killed, with post-processing or stage-out pending
+        """
+        if outcome == "final":
+            return {"workerID": check_spec.workerID, "delete": True}
+        item = {
+            "workerID": check_spec.workerID,
+            "delete": False,
+            "checkedOK": outcome == "checked",
+            "firstFailTime": check_spec.firstFailTime,
+            "lastEventTime": check_spec.lastEventTime,
+            "priority": WorkerCheckSpec.PRIO_ROUTINE,
+            "priorityTime": None,
+        }
+        if outcome == "failed" and item["firstFailTime"] is None:
+            item["firstFailTime"] = check_start
+        # post-processing goes first, for a limited time
+        if postproc:
+            if check_spec.priority == WorkerCheckSpec.PRIO_POSTPROC and check_spec.priorityTime is not None:
+                postproc_start = check_spec.priorityTime
+            else:
+                postproc_start = check_start
+            if (check_start - postproc_start).total_seconds() < self.config.postproc_priority_interval:
+                item.update(
+                    nextCheckTime=check_start,
+                    priority=WorkerCheckSpec.PRIO_POSTPROC,
+                    priorityTime=postproc_start,
+                    lastTrigger=WorkerCheckSpec.TRIG_postproc,
+                )
+                return item
+        # next check later
+        if outcome in ("failed", "retry"):
+            interval = self.config.check_retry_interval
+            item["lastTrigger"] = WorkerCheckSpec.TRIG_retry
         else:
-            tmpQueLog.error("failed to check workers")
-        workSpecsToEnqueue = list(workSpecsToEnqueue_dict.values())
-        workSpecsToEnqueueToHead = list(workSpecsToEnqueueToHead_dict.values())
-        retVal = workSpecsToEnqueue, workSpecsToEnqueueToHead, timeNow_timestamp, fifoCheckInterval
+            item["lastTrigger"] = WorkerCheckSpec.TRIG_poll
+        item["nextCheckTime"] = check_start + datetime.timedelta(seconds=interval * (1 + jitter))
+        return item
+
+    # claim due workers, check them, and release them with next schedule. Return the number of workers claimed
+    def check_due_workers(self, locked_by):
+        mainLog = self.make_logger(_logger, f"id={locked_by}", method_name="check_due_workers")
+        lock_token, workspecs_per_queue, check_specs = self.dbProxy.claim_workers_to_check(locked_by, self.config.max_workers, self.config.lock_interval)
+        if lock_token is None:
+            mainLog.error("failed to claim workers to check")
+            return 0
+        if not check_specs:
+            return 0
+        sw = core_utils.get_stopwatch()
+        check_start = core_utils.naive_utcnow()
+        max_lag = max((check_start - check_spec.nextCheckTime).total_seconds() for check_spec in check_specs.values())
+        mainLog.debug(f"claimed {len(check_specs)} workers; max lag {max_lag:.0f} sec")
+        release_list = []
+        jitter = 0
+        n_outcome = {}
+        for queueName, per_config in workspecs_per_queue.items():
+            config_groups = []
+            for configID, workSpecsList in per_config.items():
+                config_groups += self.queueConfigMapper.split_by_config_id(queueName, configID, workSpecsList, lambda workSpecs: workSpecs[0].configID)
+            for configID, workSpecsList in config_groups:
+                tmpQueLog = self.make_logger(_logger, f"id={locked_by} queue={queueName}", method_name="check_due_workers")
+                # queue configuration and monitor plugin; None if the queue configuration is missing
+                queueConfig = None
+                monCore = None
+                check_interval = self.config.default_check_interval
+                got_plugin = True
+                if self.queueConfigMapper.has_queue(queueName, configID):
+                    try:
+                        queueConfig = self.queueConfigMapper.get_queue(queueName, configID)
+                        monCore = self.pluginFactory.get_plugin(queueConfig.monitor)
+                        check_interval = self.get_check_interval(monCore, queueName, tmpQueLog)
+                    except Exception:
+                        got_plugin = False
+                        tmpQueLog.error("failed to get queue configuration or monitor plugin")
+                        core_utils.dump_error_message(tmpQueLog)
+                # sort out workers to check
+                outcome_map = {}
+                workSpecsToCheck = []
+                for workSpecs in workSpecsList:
+                    workSpec = workSpecs[0]
+                    if workSpec.status in _active_statuses:
+                        workSpecsToCheck.append(workSpecs)
+                    elif workSpec.is_final_status():
+                        outcome_map[workSpec.workerID] = ("final", False)
+                    else:
+                        outcome_map[workSpec.workerID] = ("skipped", False)
+                # check workers
+                if workSpecsToCheck:
+                    retMap = None
+                    if got_plugin:
+                        try:
+                            retMap = self.check_and_update_workers(locked_by, queueName, workSpecsToCheck, queueConfig, monCore, check_specs)
+                        except Exception as e:
+                            tmpQueLog.error(f"check_and_update_workers excepted with {e}")
+                            core_utils.dump_error_message(tmpQueLog)
+                    for workSpecs in workSpecsToCheck:
+                        workerID = workSpecs[0].workerID
+                        outcome_map[workerID] = ("retry", False) if retMap is None else retMap.get(workerID, ("retry", False))
+                # release items
+                for workerID, (outcome, postproc) in outcome_map.items():
+                    # the same jitter for each group of workers, so that they are released with one statement
+                    if len(release_list) % _jitter_group_size == 0:
+                        jitter = random.uniform(0, self.config.check_jitter)
+                    release_list.append(self.make_release_item(check_specs[workerID], check_start, outcome, check_interval, jitter, postproc))
+                    n_outcome[outcome] = n_outcome.get(outcome, 0) + 1
+                    if postproc:
+                        n_outcome["postproc"] = n_outcome.get("postproc", 0) + 1
+        # release workers
+        if not self.dbProxy.release_checked_workers(lock_token, check_start, release_list):
+            mainLog.error("failed to release workers; they will be checked again after lockInterval")
+        if sw.get_elapsed_time_in_sec() > self.config.lock_interval:
+            mainLog.warning(f"checking {len(check_specs)} workers was longer than lockInterval " + sw.get_elapsed_time())
+        mainLog.info(f"checked {len(check_specs)} workers with outcomes {n_outcome}; max lag {max_lag:.0f} sec" + sw.get_elapsed_time())
+        return len(check_specs)
+
+    # core of monitor agent to check workers in workSpecsList of queueName
+    def check_and_update_workers(self, lockedBy, queueName, workSpecsList, queueConfig, monCore, check_specs):
+        """
+        Check workers and update them in DB. queueConfig and monCore are None if the queue configuration is missing.
+        Return {workerID: (outcome, postproc)} as arguments of make_release_item, or None if not checked at all.
+        """
+        tmpQueLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName}", method_name="check_and_update_workers")
+        allWorkers = [item for sublist in workSpecsList for item in sublist]
+        if queueConfig is None:
+            tmpQueLog.error("config not found")
+            # nothing can check the workers; end the ones too old to keep waiting for the queue configuration
+            tmpRetMap = self.end_unconfigured_workers(allWorkers, tmpQueLog)
+            if not tmpRetMap:
+                return None
+            workSpecsList = [workSpecs for workSpecs in workSpecsList if workSpecs[0].workerID in tmpRetMap]
+            messenger = None
+        else:
+            messenger = self.pluginFactory.get_plugin(queueConfig.messenger)
+            # check workers
+            tmpQueLog.debug(f"checking {len(allWorkers)} workers")
+            tmpStat, tmpRetMap = self.check_workers(monCore, messenger, allWorkers, queueConfig, tmpQueLog, check_specs)
+            if not tmpStat:
+                tmpQueLog.error("failed to check workers")
+                return None
+        # loop over all worker chunks
+        tmpQueLog.debug("update jobs and workers")
+        retMap = {}
+        for workSpecs in workSpecsList:
+            jobSpecs = None
+            pandaIDsList = []
+            eventsToUpdateList = []
+            filesToStageOutList = dict()
+            mapType = workSpecs[0].mapType
+            chunk_outcome_map = {}
+            # loop over workSpecs
+            for workSpec in workSpecs:
+                tmpLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName} workerID={workSpec.workerID}", method_name="check_and_update_workers")
+                tmpOut = tmpRetMap[workSpec.workerID]
+                oldStatus = tmpOut["oldStatus"]
+                newStatus = tmpOut["newStatus"]
+                monStatus = tmpOut["monStatus"]
+                diagMessage = tmpOut["diagMessage"]
+                workAttributes = tmpOut["workAttributes"]
+                eventsToUpdate = tmpOut["eventsToUpdate"]
+                filesToStageOut = tmpOut["filesToStageOut"]
+                eventsRequestParams = tmpOut["eventsRequestParams"]
+                nJobsToReFill = tmpOut["nJobsToReFill"]
+                pandaIDs = tmpOut["pandaIDs"]
+                isChecked = tmpOut["isChecked"]
+                # check status
+                if newStatus not in WorkSpec.ST_LIST:
+                    tmpLog.error(f"unknown status={newStatus}. Keep status={workSpec.status}")
+                    newStatus = workSpec.status
+                    monStatus = workSpec.status
+                    isChecked = False
+                # update worker; status stays when newStatus would reverse it
+                workSpec.set_status(newStatus)
+                tmpLog.debug(
+                    f"oldStatus={oldStatus} newStatus={newStatus} monitoredStatus={monStatus} workSpecStatus={workSpec.status} diag={diagMessage} "
+                    f"postProcessed={workSpec.is_post_processed()} files={filesToStageOut}"
+                )
+                workSpec.set_work_attributes(workAttributes)
+                workSpec.set_dialog_message(diagMessage)
+                if monStatus == WorkSpec.ST_failed:
+                    if not workSpec.has_pilot_error() and workSpec.errorCode is None:
+                        workSpec.set_pilot_error(PilotErrors.GENERALERROR, diagMessage)
+                elif monStatus == WorkSpec.ST_cancelled:
+                    if not workSpec.has_pilot_error() and workSpec.errorCode is None:
+                        workSpec.set_pilot_error(PilotErrors.PANDAKILL, diagMessage)
+                # final on the resource or killed
+                endedOnResource = monStatus in _final_mon_statuses
+                if endedOnResource:
+                    workSpec.set_work_params({"finalMonStatus": monStatus})
+                # request events
+                if eventsRequestParams != {}:
+                    workSpec.eventsRequest = WorkSpec.EV_requestEvents
+                    workSpec.eventsRequestParams = eventsRequestParams
+                # jobs to refill
+                if nJobsToReFill is not None:
+                    workSpec.nJobsToReFill = nJobsToReFill
+                # get associated jobs for the worker chunk
+                if workSpec.hasJob == 1 and jobSpecs is None:
+                    jobSpecs = self.dbProxy.get_jobs_with_worker_id(workSpec.workerID, None, only_running=True, slim=True)
+                # pandaIDs for push
+                pandaIDsList.append(pandaIDs)
+                if len(eventsToUpdate) > 0:
+                    eventsToUpdateList.append(eventsToUpdate)
+                if len(filesToStageOut) > 0:
+                    filesToStageOutList[workSpec.workerID] = filesToStageOut
+                # apfmon status update
+                if newStatus != oldStatus:
+                    self.apfmon.update_worker(workSpec, monStatus)
+                # outcome
+                if workSpec.is_final_status():
+                    chunk_outcome_map[workSpec.workerID] = ("final", False)
+                else:
+                    # post-processing or stage-out is pending when ended on the resource
+                    chunk_outcome_map[workSpec.workerID] = ("checked" if isChecked else "failed", endedOnResource)
+            # update jobs and workers
+            if jobSpecs is not None and len(jobSpecs) > 0:
+                tmpQueLog.debug(f"updating {len(jobSpecs)} jobs with {len(workSpecs)} workers")
+                core_utils.update_job_attributes_with_workers(mapType, jobSpecs, workSpecs, filesToStageOutList, eventsToUpdateList)
+            # update local database
+            tmpRet = self.dbProxy.update_jobs_workers(jobSpecs, workSpecs, lockedBy, pandaIDsList)
+            if not tmpRet:
+                for workSpec in workSpecs:
+                    tmpLog = self.make_logger(_logger, f"id={lockedBy} queue={queueName} workerID={workSpec.workerID}", method_name="check_and_update_workers")
+                    tmpLog.error("failed to update the DB. Will retry")
+                    chunk_outcome_map[workSpec.workerID] = ("retry", False)
+            else:
+                if jobSpecs is not None:
+                    for jobSpec in jobSpecs:
+                        tmpLog = self.make_logger(_logger, f"id={lockedBy} PandaID={jobSpec.PandaID}", method_name="check_and_update_workers")
+                        tmpLog.debug(f"new status={jobSpec.status} subStatus={jobSpec.subStatus} status_in_metadata={jobSpec.get_job_status_from_attributes()}")
+            # send ACK to workers for events and files
+            if messenger is not None and (len(eventsToUpdateList) > 0 or len(filesToStageOutList) > 0):
+                for workSpec in workSpecs:
+                    try:
+                        messenger.acknowledge_events_files(workSpec)
+                    except Exception:
+                        core_utils.dump_error_message(tmpQueLog)
+                        tmpQueLog.error(f"failed to send ACK to workerID={workSpec.workerID}")
+            retMap.update(chunk_outcome_map)
         tmpQueLog.debug("done")
-        return retVal
+        return retMap
+
+    # end workers older than workerMaxLifetimeHours without checking them, when their queue configuration is gone
+    def end_unconfigured_workers(self, all_workers, tmp_log):
+        """
+        Return {workerID: check result} in the format of check_workers, only for workers to end
+        """
+        retMap = {}
+        if not self.config.worker_max_lifetime_hours:
+            return retMap
+        timeLimit = core_utils.naive_utcnow() - datetime.timedelta(hours=self.config.worker_max_lifetime_hours)
+        for workSpec in all_workers:
+            if workSpec.creationTime is None or workSpec.creationTime > timeLimit:
+                continue
+            diagMessage = f"Cancelled by Harvester since queue configuration is missing and worker is older than {self.config.worker_max_lifetime_hours} hours"
+            tmp_log.warning(f"cancel workerID={workSpec.workerID} created at {workSpec.creationTime} without killing it, since queue configuration is missing")
+            if not workSpec.has_pilot_error():
+                workSpec.set_pilot_error(PilotErrors.FAILEDBYSERVER, diagMessage)
+            retMap[workSpec.workerID] = make_check_result(workSpec, WorkSpec.ST_cancelled, diagMessage)
+        return retMap
 
     # wrapper for checkWorkers
-    def check_workers(self, mon_core, messenger, all_workers, queue_config, tmp_log, from_fifo):
-        # check timeout value
-        try:
-            checkTimeout = mon_core.checkTimeout
-        except Exception:
-            try:
-                checkTimeout = harvester_config.monitor.checkTimeout
-            except Exception:
-                checkTimeout = None
-        try:
-            workerQueueTimeLimit = harvester_config.monitor.workerQueueTimeLimit
-        except AttributeError:
-            workerQueueTimeLimit = 172800
+    def check_workers(self, mon_core, messenger, all_workers, queue_config, tmp_log, check_specs):
+        """
+        check_specs is {workerID: WorkerCheckSpec}, giving the start of consecutive check failures before this check
+        """
+        checkTimeout = getattr(mon_core, "checkTimeout", self.config.check_timeout)
+        workerQueueTimeLimit = self.config.worker_queue_time_limit
         workersToCheck = []
+        workerIDsToKill = set()
         thingsToPostProcess = []
         retMap = dict()
         for workSpec in all_workers:
-            eventsRequestParams = {}
-            eventsToUpdate = []
-            pandaIDs = []
             workStatus = None
-            workAttributes = None
-            filesToStageOut = []
             nJobsToReFill = None
             if workSpec.has_work_params("finalMonStatus"):
                 # to post-process
@@ -621,19 +570,7 @@ class Monitor(AgentBase):
                 else:
                     workersToCheck.append(workSpec)
             # add
-            retMap[workSpec.workerID] = {
-                "oldStatus": workSpec.status,
-                "newStatus": workStatus,
-                "monStatus": workStatus,
-                "workAttributes": workAttributes,
-                "filesToStageOut": filesToStageOut,
-                "eventsRequestParams": eventsRequestParams,
-                "eventsToUpdate": eventsToUpdate,
-                "diagMessage": "",
-                "pandaIDs": pandaIDs,
-                "nJobsToReFill": nJobsToReFill,
-                "isChecked": True,
-            }
+            retMap[workSpec.workerID] = make_check_result(workSpec, workStatus, n_jobs_to_refill=nJobsToReFill)
         # check workers
         tmp_log.debug("checking workers with plugin")
         try:
@@ -666,12 +603,9 @@ class Monitor(AgentBase):
                     if newStatus is None:
                         tmp_log.warning(f"Failed to check workerID={workerID} with {diagMessage}")
                         retMap[workerID]["isChecked"] = False
-                        # set status
-                        if (
-                            workSpec.checkTime is not None
-                            and checkTimeout is not None
-                            and timeNow - workSpec.checkTime > datetime.timedelta(seconds=checkTimeout)
-                        ):
+                        # set status when checks keep failing for longer than checkTimeout
+                        firstFailTime = check_specs[workerID].firstFailTime
+                        if firstFailTime is not None and checkTimeout is not None and timeNow - firstFailTime > datetime.timedelta(seconds=checkTimeout):
                             if getattr(mon_core, "preserveUnknownWorkers", False) and getattr(workSpec, "nativeStatus", None) == "unknown":
                                 if workSpec.killTime is not None and workSpec.killTime <= timeNow:
                                     # Harvester has already ordered the kill, so the scheduler's silence ends the worker
@@ -689,8 +623,8 @@ class Monitor(AgentBase):
                                     newStatus = workSpec.status
                             else:
                                 # kill due to timeout
-                                tmp_log.debug(f"kill workerID={workerID} due to consecutive check failures")
-                                self.dbProxy.mark_workers_to_kill_by_workerids([workSpec.workerID])
+                                tmp_log.debug(f"kill workerID={workerID} due to consecutive check failures since {firstFailTime}")
+                                workerIDsToKill.add(workerID)
                                 newStatus = WorkSpec.ST_cancelled
                                 diagMessage = "Killed by Harvester due to consecutive worker check failures. " + diagMessage
                                 workSpec.set_pilot_error(PilotErrors.FAILEDBYSERVER, diagMessage)
@@ -700,15 +634,29 @@ class Monitor(AgentBase):
                     # request kill
                     if messenger.kill_requested(workSpec):
                         tmp_log.debug(f"kill workerID={workerID} as requested")
-                        self.dbProxy.mark_workers_to_kill_by_workerids([workSpec.workerID])
+                        workerIDsToKill.add(workerID)
                     # stuck queuing for too long
                     if workSpec.status == WorkSpec.ST_submitted and timeNow > workSpec.submitTime + datetime.timedelta(seconds=workerQueueTimeLimit):
                         tmp_log.debug(f"kill workerID={workerID} due to queuing longer than {workerQueueTimeLimit} seconds")
-                        self.dbProxy.mark_workers_to_kill_by_workerids([workSpec.workerID])
+                        workerIDsToKill.add(workerID)
                         diagMessage = "Killed by Harvester due to worker queuing too long. " + diagMessage
                         workSpec.set_pilot_error(PilotErrors.FAILEDBYSERVER, diagMessage)
                         # set closed
                         workSpec.set_pilot_closed()
+                    # alive for too long
+                    if (
+                        self.config.worker_max_lifetime_hours
+                        and newStatus not in _final_mon_statuses
+                        and workSpec.creationTime is not None
+                        and timeNow > workSpec.creationTime + datetime.timedelta(hours=self.config.worker_max_lifetime_hours)
+                    ):
+                        tmp_log.warning(
+                            f"kill workerID={workerID} created at {workSpec.creationTime} due to living longer than {self.config.worker_max_lifetime_hours} hours"
+                        )
+                        workerIDsToKill.add(workerID)
+                        newStatus = WorkSpec.ST_cancelled
+                        diagMessage = "Killed by Harvester due to worker living longer than workerMaxLifetimeHours. " + diagMessage
+                        workSpec.set_pilot_error(PilotErrors.FAILEDBYSERVER, diagMessage)
                     # expired heartbeat - only when requested in the configuration
                     try:
                         # check if the queue configuration requires checking for worker heartbeat
@@ -721,7 +669,7 @@ class Monitor(AgentBase):
                             tmp_log.debug(f"heartbeat for workerID={workerID} is valid")
                         else:
                             tmp_log.debug(f"heartbeat for workerID={workerID} expired: sending kill request")
-                            self.dbProxy.mark_workers_to_kill_by_workerids([workSpec.workerID])
+                            workerIDsToKill.add(workerID)
                             diagMessage = "Killed by Harvester due to worker heartbeat expired. " + diagMessage
                             workSpec.set_pilot_error(PilotErrors.FAILEDBYSERVER, diagMessage)
                     # get work attributes
@@ -745,7 +693,7 @@ class Monitor(AgentBase):
                     # keep original new status
                     retMap[workerID]["monStatus"] = newStatus
                     # set running or idle while there are events to update or files to stage out
-                    if newStatus in [WorkSpec.ST_finished, WorkSpec.ST_failed, WorkSpec.ST_cancelled]:
+                    if newStatus in _final_mon_statuses:
                         isOK = True
                         if len(retMap[workerID]["filesToStageOut"]) > 0 or len(retMap[workerID]["eventsToUpdate"]) > 0:
                             if workSpec.status == WorkSpec.ST_running:
@@ -762,7 +710,7 @@ class Monitor(AgentBase):
                                 tmpStat = messenger.post_processing(workSpec, jobSpecs, workSpec.mapType)
                                 if tmpStat is None:
                                     # retry
-                                    ppTimeOut = getattr(harvester_config.monitor, "postProcessTimeout", 0)
+                                    ppTimeOut = self.config.post_process_timeout
                                     if ppTimeOut > 0:
                                         timeLimit = core_utils.naive_utcnow() - datetime.timedelta(minutes=ppTimeOut)
                                         if workSpec.endTime is None or workSpec.endTime > timeLimit:
@@ -775,81 +723,77 @@ class Monitor(AgentBase):
                                 newStatus = WorkSpec.ST_running
                             else:
                                 newStatus = WorkSpec.ST_idle
-                        # reset modification time to immediately trigger subsequent lookup
-                        if isOK and not self.monitor_fifo.enabled:
-                            workSpec.trigger_next_lookup()
                     retMap[workerID]["newStatus"] = newStatus
                     retMap[workerID]["diagMessage"] = diagMessage
                 else:
                     tmp_log.debug(f"workerID={workerID} not in retMap")
+            # request kill with one statement
+            if workerIDsToKill:
+                self.dbProxy.mark_workers_to_kill_by_workerids(sorted(workerIDsToKill))
             return True, retMap
         except Exception:
             core_utils.dump_error_message(tmp_log)
             return False, None
 
-    # ask plugin for workers to update, get workspecs, and queue the event
-    def monitor_event_deliverer(self, time_window):
+    # ask plugins for workers updated on the resource, and make them due now
+    def monitor_event_deliverer(self):
         tmpLog = self.make_logger(_logger, f"id=monitor-{self.get_pid()}", method_name="monitor_event_deliverer")
         tmpLog.debug("start")
-        for mon_core in self.eventBasedMonCoreList:
-            tmpLog.debug(f"run with {mon_core.__class__.__name__}")
-            worker_update_list = mon_core.report_updated_workers(time_window=time_window)
-            for workerID, updateTimestamp in worker_update_list:
-                retVal = self.monitor_event_fifo.putbyid(id=workerID, item=True, score=updateTimestamp)
-                if not retVal:
-                    retVal = self.monitor_event_fifo.update(id=workerID, score=updateTimestamp, temporary=0, cond_score="gt")
-                    if retVal:
-                        tmpLog.debug(f"updated event with workerID={workerID}")
-                    else:
-                        tmpLog.debug(f"event with workerID={workerID} is updated. Skipped")
-                else:
-                    tmpLog.debug(f"put event with workerID={workerID}")
-        tmpLog.debug("done")
-
-    # get events and check workers
-    def monitor_event_digester(self, locked_by, max_events):
-        tmpLog = self.make_logger(_logger, f"id=monitor-{self.get_pid()}", method_name="monitor_event_digester")
-        tmpLog.debug("start")
-        retMap = {}
-        try:
-            obj_gotten_list = self.monitor_event_fifo.getmany(mode="first", count=max_events, protective=True)
-        except Exception as e:
-            obj_gotten_list = []
-            tmpLog.error(f"monitor_event_fifo excepted with {e}")
-        workerID_list = [obj_gotten.id for obj_gotten in obj_gotten_list]
-        tmpLog.debug(f"got {len(workerID_list)} worker events")
-        if len(workerID_list) > 0:
-            updated_workers_dict = self.dbProxy.get_workers_from_ids(workerID_list)
-            tmpLog.debug("got workspecs for worker events")
-            for queueName, _val in updated_workers_dict.items():
-                for configID, workSpecsList in _val.items():
-                    qc_key = (queueName, configID)
-                    tmpLog.debug("checking workers of queueName={0} configID={1}".format(*qc_key))
-                    try:
-                        retVal = self.monitor_agent_core(locked_by, queueName, workSpecsList, from_fifo=True, config_id=configID, check_source="Event")
-                    except Exception as e:
-                        tmpLog.error(f"monitor_agent_core excepted with {e}")
-                        retVal = None  # skip the loop
-
-                    if retVal:
-                        retMap[qc_key] = retVal
-        tmpLog.debug("done")
-        return retMap
-
-    # remove outdated events
-    def monitor_event_disposer(self, event_lifetime, max_events):
-        tmpLog = self.make_logger(_logger, f"id=monitor-{self.get_pid()}", method_name="monitor_event_disposer")
-        tmpLog.debug("start")
         timeNow_timestamp = time.time()
-        try:
-            obj_gotten_list = self.monitor_event_fifo.getmany(mode="first", maxscore=(timeNow_timestamp - event_lifetime), count=max_events, temporary=True)
-        except Exception as e:
-            obj_gotten_list = []
-            tmpLog.error(f"monitor_event_fifo excepted with {e}")
-        tmpLog.debug(f"removed {len(obj_gotten_list)} events")
-        try:
-            n_events = self.monitor_event_fifo.size()
-            tmpLog.debug(f"now {n_events} events in monitor-event fifo")
-        except Exception as e:
-            tmpLog.error(f"failed to get size of monitor-event fifo: {e}")
+        # look back further when the last delivery was long ago, e.g. after an outage
+        time_window = self.config.event_time_window
+        cacheSpec = self.dbProxy.get_cache(*_event_delivery_cache_keys, from_local_cache=False)
+        if cacheSpec is not None:
+            try:
+                last_delivery_timestamp = float(cacheSpec.data)
+                overlap = max(self.config.event_time_window - self.config.event_check_interval, 0)
+                time_window = max(time_window, timeNow_timestamp - last_delivery_timestamp + overlap)
+            except Exception:
+                tmpLog.warning(f"invalid time of last delivery: {cacheSpec.data}")
+        if time_window > self.config.event_max_time_window:
+            tmpLog.warning(f"last delivery was long ago; look back only {self.config.event_max_time_window} sec instead of {time_window:.0f} sec")
+            time_window = self.config.event_max_time_window
+        # get events
+        event_list = []
+        all_ok = True
+        for mon_core in self.eventBasedMonCoreList:
+            tmpLog.debug(f"run with {mon_core.__class__.__name__} within {time_window:.0f} sec")
+            try:
+                for workerID, updateTimestamp in mon_core.report_updated_workers(time_window=time_window):
+                    event_list.append((workerID, core_utils.naive_utcfromtimestamp(updateTimestamp)))
+            except Exception:
+                all_ok = False
+                tmpLog.error(f"failed to get updated workers with {mon_core.__class__.__name__}")
+                core_utils.dump_error_message(tmpLog)
+        # make workers due
+        n_applied = self.dbProxy.apply_worker_events(event_list)
+        tmpLog.info(f"applied {n_applied} new events out of {len(event_list)} reported")
+        # record the time of the delivery
+        if all_ok:
+            self.dbProxy.refresh_cache(*_event_delivery_cache_keys, f"{timeNow_timestamp:.3f}")
         tmpLog.debug("done")
+
+    # make the schedule consistent with workers in DB
+    def reconcile_schedule(self):
+        tmpLog = self.make_logger(_logger, f"id=monitor-{self.get_pid()}", method_name="reconcile_schedule")
+        tmpLog.debug("start")
+        retVal = self.dbProxy.reconcile_worker_checks(
+            self.config.default_check_interval, self.config.max_schedule_ahead, self.config.stale_check_age, jitter_fraction=self.config.first_check_jitter
+        )
+        if retVal is None:
+            tmpLog.error("failed to reconcile")
+            return
+        tmpLog.info(f"done with {retVal}")
+        # added schedules are expected only when starting with an empty or outdated schedule
+        if retVal["n_inserted"] > 0 and Monitor.reconciledInProcess:
+            tmpLog.warning(f"added schedules of {retVal['n_inserted']} workers missing one")
+        if retVal["n_clamped"] > 0:
+            tmpLog.warning(f"made due now {retVal['n_clamped']} workers scheduled too far in the future")
+        if retVal["n_stale"] > 0:
+            tmpLog.warning(f"{retVal['n_stale']} active workers not checked for longer than {self.config.stale_check_age} sec")
+        Monitor.reconciledInProcess = True
+        # delete the cache of target hosts no longer refreshed, e.g. removed from configuration; once in a while
+        if time.time() >= Monitor.lastTargetCacheCleanupTimestamp + _target_cache_max_age:
+            Monitor.lastTargetCacheCleanupTimestamp = time.time()
+            n_deleted = self.dbProxy.clean_worker_target_cache(_target_cache_max_age)
+            tmpLog.debug(f"deleted {n_deleted} rows of worker target cache not refreshed for {_target_cache_max_age} sec")

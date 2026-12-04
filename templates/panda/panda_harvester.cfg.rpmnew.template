@@ -23,6 +23,16 @@ debugger_port = 19550
 # capability to dynamically change plugins
 dynamic_plugin_change = False
 
+# extra configs of plugins, in JSON as {"<plugin class name>": {<key>: <value>, ...}, ...}; must span multiple lines
+# to be parsed as JSON. Keys:
+#   HTCondorSubmitter: "submit_with_python" (default true; false to submit with condor_submit command instead of
+#     the version 2 Python API), "submit_arc_grid_type"
+#   HTCondorMonitor: "use_condor_history" (false to disable condor history)
+#extraPluginConfigs =
+#    {
+#    "HTCondorSubmitter": {"submit_with_python": false}
+#    }
+
 
 
 
@@ -33,11 +43,8 @@ dynamic_plugin_change = False
 
 [db]
 
-# verbose
+# verbose; log every SQL statement with the name of the DB proxy method running it
 verbose = False
-
-# use inspect for decorator of verbose messages
-useInspect = False
 
 # number of database connections in each process
 nConnections = 10
@@ -71,27 +78,6 @@ reconnectTimeout = 300
 
 # synchronize max workerID when starting up
 syncMaxWorkerID = False
-
-
-
-
-##########################
-#
-# FIFO parameters
-#
-
-[fifo]
-
-# module and class names to provide the fifo queue
-fifoModule = pandaharvester.harvesterfifo.sqlite_fifo
-fifoClass = SqliteFifo
-
-# database filename for sqlite fifo plugin
-# must be different from main Harvester DB and other fifo DBs if using sqlite
-# different db filenames for fifos of different titles
-# a titile can be named after a harvester agent (e.g. monitor) or other special components
-# placeholder $(TITLE) should be used in filename; it will then be changed to the title name
-database_filename = /dev/shm/$(TITLE)_fifo.db
 
 
 
@@ -211,10 +197,11 @@ autoBlacklist = False
 # restrict to a certain pilot version (optional)
 #pilotVersion = 2
 
-# update interval in sec (default: 600) - period to update qconf
+# update interval in sec (default: 600) - max age of the queue config in a process; it is reloaded earlier when any of its
+# sources changes (queues_config_file and resolver data refreshed by cacher, local config file, harvester-admin qconf refresh)
 updateInterval = 600
 
-# check interval in sec (default: 5) - period for other agent threads to check last qconf update
+# check interval in sec (default: 5) - period for each process to check if any source of the queue config changed
 checkInterval = 5
 
 
@@ -388,59 +375,64 @@ respectSleepTime = False
 # number of threads
 nThreads = 3
 
-# max number of workers to try in one cycle
+# max number of workers to check in one cycle of a thread
 maxWorkers = 500
 
-# lock interval in sec
+# lease of workers being checked in sec; workers are checked again after this if a thread dies while checking them
 lockInterval = 600
 
-# check interval in sec
-checkInterval = 300
+# interval in sec between routine checks of a worker, also the delay of its first check.
+# A queue can override it with checkInterval in its monitor plugin parameters, or in its common parameters
+checkInterval = 1800
 
-# timeout in sec to give up checking if it keeps failing
+# fraction of the check interval to randomize the first check of a worker within +-firstCheckJitter, to spread the load
+#firstCheckJitter = 0.1
+
+# fraction of the check interval to randomize next checks of a worker within +checkJitter; never earlier than the check interval
+#checkJitter = 0
+
+# upper bound in sec on the check interval of every worker, including workers whose queue configuration predates a change; 0 for none
+#maxCheckInterval = 0
+
+# interval in sec to check a worker again after a failed check
+#checkRetryInterval = 300
+
+# kill a worker whose checks keep failing for longer than this, in sec
 checkTimeout = 3600
 
-# sleep interval in sec
-sleepTime = 600
+# sleep interval in sec when no worker is due
+#idleSleepTime = 10
 
-# whether to use fifo
-fifoEnable = False
+# minimum interval in sec to log, in DEBUG, that a monitor thread keeps finding no worker to check
+#idleLogInterval = 300
 
-# sleep interval in millisecond using fifo
-fifoSleepTimeMilli = 15000
+# interval in sec to make the worker check schedule consistent with workers
+#reconcileInterval = 600
 
-# check interval in fifo in sec
-fifoCheckInterval = 120
+# warn about active workers not checked for longer than this, in sec; 3 * checkInterval by default
+#staleCheckAge = 5400
 
-# check duration of a fifo cycle in sec
-fifoCheckDuration = 60
-
-# interval of force enqueue in sec
-fifoForceEnqueueInterval = 1500
-
-# max number of workers to be populated into fifo
-#fifoMaxWorkersToPopulate = 100000
-
-# max number of workers in a chunk to enqueue
-fifoMaxWorkersPerChunk = 500
-
-# max interval in sec a post-processing worker can preempt in fifo
-fifoMaxPreemptInterval = 60
-
-# upper bound in sec on the fifo check interval of every worker, including workers whose queue configuration predates a change; 0 for none
-#fifoMaxCheckInterval = 30
-
-# lower bound in sec on useCondorHistoryMaxAge of HTCondorMonitor, including workers whose queue configuration predates a change; 0 for none
-#historyMaxAgeFloor = 86400
-
-# plugin cache parameters (used if monitor plugin supports)
-#pluginCacheEnable = True
-#pluginCacheRefreshInterval = 300
+# max interval in sec a post-processing worker is checked before others
+#postProcessPriorityInterval = 60
 
 # workers will be killed if stuck queuing (submitted) for longer than this
 workerQueueTimeLimit = 172800
 
-# enable event-based monitor check. Only works when fifoEnable is True
+# timeout for post-processing in minutes. 0 to give up immediately
+postProcessTimeout = 0
+
+# plugin cache parameters (used if monitor plugin supports, e.g. HTCondorMonitor)
+# the cache is shared by all threads and processes in worker_target_cache_table; refreshed by one at a time every pluginCacheRefreshInterval sec
+#pluginCacheEnable = True
+#pluginCacheRefreshInterval = 240
+
+# workers will be killed if alive for longer than this many hours since creation; 0 to disable. Default 720 (30 days).
+# Workers of a queue no longer in the queue configuration are handled with the queue configuration they were submitted with, kept in DB;
+# those without one cannot be checked, killed or cleaned up, and once older than this, the monitor sets them to cancelled without killing,
+# and the sweeper deletes them from DB without cleanup
+#workerMaxLifetimeHours = 720
+
+# enable event-based monitor check, to check workers soon after they are updated on the resource
 eventBasedEnable = False
 
 # list of plugins for event-based check. Mandatory when eventBasedEnable is True
@@ -455,23 +447,15 @@ eventBasedEnable = False
 #    }
 #  ]
 
-# interval of event-based check to query with plugin, in sec
+# interval of event-based check to query with plugin, in sec. Also the delay of the first check of new workers when enabled
 #eventBasedCheckInterval = 300
 
 # time window of event-based check to check within, in sec
 #eventBasedTimeWindow = 450
 
-# max number of events of event-based check to handle in one cycle
-#eventBasedCheckMaxEvents = 500
+# max time window in sec to look back after event-based check did not run for a while, e.g. after an outage
+#eventBasedMaxTimeWindow = 3600
 
-# lifetime of an event in event-based check, in sec
-#eventBasedEventLifetime = 1800
-
-# max number of expired events to remove in one cycle
-#eventBasedRemoveMaxEvents = 2000
-
-# timeout for post-processing in minutes. 0 to give up immediately
-postProcessTimeout = 0
 
 
 

@@ -31,8 +31,8 @@ class TokenKeyCredManager(BaseCredManager):
                 main_log.debug(f"token key file {self.token_key_file} not found")
                 return False
             # check if the key file is fresh
-            mod_time = datetime.datetime.fromtimestamp(os.stat(self.token_key_file).st_mtime, datetime.timezone.utc)
-            if datetime.datetime.now(datetime.timezone.utc) - mod_time < datetime.timedelta(minutes=self.refresh_interval):
+            mod_time = core_utils.aware_utcfromtimestamp(os.stat(self.token_key_file).st_mtime)
+            if core_utils.aware_utcnow() - mod_time < datetime.timedelta(minutes=self.refresh_interval):
                 main_log.debug(f"token key {self.token_key_file} is fresh")
                 return True
             main_log.debug(f"token key {self.token_key_file} is outdated")

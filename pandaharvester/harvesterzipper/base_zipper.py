@@ -93,7 +93,7 @@ class BaseZipper(PluginBase):
                         f.write(f"{associatedFile}\n")
                 # make command
                 com = f"tar -c -f {tmpZipPath} -T {tmpZipPathIn} "
-                com += "--transform 's/.*\///' "
+                com += r"--transform 's/.*\///' "
                 # execute
                 p = subprocess.Popen(com, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 stdOut, stdErr = p.communicate()
@@ -153,19 +153,10 @@ class BaseZipper(PluginBase):
 
             def _check_assfile_existence(fileSpec):
                 in_data = "\\n".join([f"{assFileSpec.path}" for assFileSpec in fileSpec.associatedFiles])
+                ass_dir = os.path.dirname(next(iter(fileSpec.associatedFiles)).path)
                 com1 = (
-                    "ssh "
-                    "-o StrictHostKeyChecking=no "
-                    "-i {sshkey} "
-                    "{userhost} "
-                    '"{fileop_script} write_tmpfile --suffix {suffix} --dir {dir} \\"{data}\\" "'
-                ).format(
-                    sshkey=self.sshkey,
-                    userhost=self.userhost,
-                    fileop_script=self.fileop_script,
-                    suffix="_check-exist.tmp",
-                    dir=os.path.dirname(next(iter(fileSpec.associatedFiles)).path),
-                    data=in_data,
+                    f"ssh -o StrictHostKeyChecking=no -i {self.sshkey} {self.userhost} "
+                    f'"{self.fileop_script} write_tmpfile --suffix _check-exist.tmp --dir {ass_dir} \\"{in_data}\\" "'
                 )
                 # execute
                 p1 = subprocess.Popen(com1, shell=True, close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -182,15 +173,8 @@ class BaseZipper(PluginBase):
                 existence_set = set()
                 # make command
                 com2 = (
-                    "ssh "
-                    "-o StrictHostKeyChecking=no "
-                    "-i {sshkey} "
-                    "{userhost} "
-                    "\"cat {arg_file} | xargs -I%% sh -c ' test -f %% && echo T || echo F ' \" "
-                ).format(
-                    sshkey=self.sshkey,
-                    userhost=self.userhost,
-                    arg_file=tmpargfile_name,
+                    f"ssh -o StrictHostKeyChecking=no -i {self.sshkey} {self.userhost} "
+                    f"\"cat {tmpargfile_name} | xargs -I%% sh -c ' test -f %% && echo T || echo F ' \" "
                 )
                 # execute
                 p2 = subprocess.Popen(com2, shell=True, close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -282,14 +266,8 @@ class BaseZipper(PluginBase):
             self.zip_tmp_log.debug(f"{lfn} start zipPath={zipPath} with {len(arg_dict['associatedFiles'])} files")
             in_data = "\\n".join([f"{path}" for path in arg_dict["associatedFiles"]])
             com0 = (
-                "ssh " "-o StrictHostKeyChecking=no " "-i {sshkey} " "{userhost} " '"{fileop_script} write_tmpfile --suffix {suffix} --dir {dir} \\"{data}\\" "'
-            ).format(
-                sshkey=self.sshkey,
-                userhost=self.userhost,
-                fileop_script=self.fileop_script,
-                suffix="_tar-name.tmp",
-                dir=os.path.dirname(zipPath),
-                data=in_data,
+                f"ssh -o StrictHostKeyChecking=no -i {self.sshkey} {self.userhost} "
+                f'"{self.fileop_script} write_tmpfile --suffix _tar-name.tmp --dir {os.path.dirname(zipPath)} \\"{in_data}\\" "'
             )
             # execute
             p0 = subprocess.Popen(com0, shell=True, close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -305,16 +283,8 @@ class BaseZipper(PluginBase):
             # tmp zip file names
             tmpZipPath = zipPath + "." + str(uuid.uuid4())
             com1 = (
-                "ssh "
-                "-o StrictHostKeyChecking=no "
-                "-i {sshkey} "
-                "{userhost} "
-                "\"test -f {tmpZipPath} || tar -cf {tmpZipPath} -T {arg_file} --transform 's;.*/;;' \""
-            ).format(
-                sshkey=self.sshkey,
-                userhost=self.userhost,
-                tmpZipPath=tmpZipPath,
-                arg_file=tmpargfile_name,
+                f"ssh -o StrictHostKeyChecking=no -i {self.sshkey} {self.userhost} "
+                f"\"test -f {tmpZipPath} || tar -cf {tmpZipPath} -T {tmpargfile_name} --transform 's;.*/;;' \""
             )
             # execute
             p1 = subprocess.Popen(com1, shell=True, close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -352,12 +322,7 @@ class BaseZipper(PluginBase):
                 self.zip_tmp_log.error(msgStr)
                 return None, msgStr, {}
             # rename to be zipPath
-            com2 = ("ssh " "-o StrictHostKeyChecking=no " "-i {sshkey} " "{userhost} " '"test -f {zipPath} || mv {tmpZipPath} {zipPath}"').format(
-                sshkey=self.sshkey,
-                userhost=self.userhost,
-                zipPath=zipPath,
-                tmpZipPath=tmpZipPath,
-            )
+            com2 = f'ssh -o StrictHostKeyChecking=no -i {self.sshkey} {self.userhost} "test -f {zipPath} || mv {tmpZipPath} {zipPath}"'
             p2 = subprocess.Popen(com2, shell=True, close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             p2.communicate()
             del p2

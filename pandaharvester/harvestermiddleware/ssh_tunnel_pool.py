@@ -76,24 +76,14 @@ class SshTunnelPool(object):
             # get a free port
             s = socket.socket()
             s.bind(("", 0))
-            com = "ssh -L {local_bind_port}:127.0.0.1:{remote_bind_port} "
-            com += "-p {remote_port} {ssh_username}@{remote_host} "
+            local_bind_port = s.getsockname()[1]
+            com = f"ssh -L {local_bind_port}:127.0.0.1:{remote_bind_port} "
+            com += f"-p {remote_port} {ssh_username}@{remote_host} "
             com += "-o ServerAliveInterval=120 -o ServerAliveCountMax=2 "
             if private_key is not None:
-                com += "-i {private_key} "
+                com += f"-i {private_key} "
             if jump_port is not None:
-                com += '-o ProxyCommand="ssh -p {jump_port} {ssh_username}@{jump_host} -W %h:%p" '
-            local_bind_port = s.getsockname()[1]
-            com = com.format(
-                remote_host=remote_host,
-                remote_port=remote_port,
-                remote_bind_port=remote_bind_port,
-                ssh_username=ssh_username,
-                private_key=private_key,
-                jump_host=jump_host,
-                jump_port=jump_port,
-                local_bind_port=local_bind_port,
-            )
+                com += f'-o ProxyCommand="ssh -p {jump_port} {ssh_username}@{jump_host} -W %h:%p" '
             s.close()
             # list of expected strings
             loginString = "login_to_be_confirmed_with " + uuid.uuid4().hex

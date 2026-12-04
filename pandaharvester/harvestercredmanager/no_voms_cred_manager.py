@@ -84,15 +84,9 @@ class NoVomsCredManager(BaseCredManager):
             userkey_value = self.inCertFile
         lifetimeOpt = self.lifetimeOptFormat.format(lifetime=self.lifetime)
         # command
-        comStr = "{renew_command} -rfc {noregen_option} {voms_option} " "-out {out} {lifetime} -cert={cert} -key={key} {extrea_renew_opts}".format(
-            renew_command=self.renewCommand,
-            noregen_option=noregen_option,
-            voms_option=voms_option,
-            out=self.outCertFile,
-            lifetime=lifetimeOpt,
-            cert=usercert_value,
-            key=userkey_value,
-            extrea_renew_opts=self.extraRenewOpts,
+        comStr = (
+            f"{self.renewCommand} -rfc {noregen_option} {voms_option} "
+            f"-out {self.outCertFile} {lifetimeOpt} -cert={usercert_value} -key={userkey_value} {self.extraRenewOpts}"
         )
         main_log.debug(comStr)
         try:

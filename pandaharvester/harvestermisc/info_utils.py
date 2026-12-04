@@ -78,9 +78,15 @@ class CachedDictBase(dict, PluginBase, metaclass=SingletonWithCacherKey):
         """
         self.last_refresh_ts = time.time() - self.refresh_period + 5
 
-    def _refresh(self):
+    def force_refresh(self):
+        """
+        Refresh now with the data in DB, regardless of the refresh period and the cache in the process
+        """
+        self._refresh(force=True)
+
+    def _refresh(self, force=False):
         with self.lock:
-            if self._is_fresh():
+            if not force and self._is_fresh():
                 return
             tmp_log = self.make_logger(_logger, f"cacher_key={self.cacher_key}", method_name="_refresh", send_dialog=False)
             # get cached data; note the key can be absent in DB, e.g. when it is not in the data of the cacher section in the cfg
@@ -89,7 +95,7 @@ class CachedDictBase(dict, PluginBase, metaclass=SingletonWithCacherKey):
                 tmp_log.warning("cacher_key is not set; skipped")
             else:
                 try:
-                    data_cache = self.dbInterface.get_cache(self.cacher_key)
+                    data_cache = self.dbInterface.get_cache(self.cacher_key, from_local_cache=not force)
                 except Exception as e:
                     tmp_log.warning(f"failed to get cache with {e.__class__.__name__}: {e} ; skipped")
             cache_data = getattr(data_cache, "data", None)
@@ -163,14 +169,19 @@ class PandaQueuesDict(CachedDictBase):
     def _update_from_cache(self, cache_data):
         panda_queues_dict = cache_data
         for k, v in panda_queues_dict.items():
-            # handle per-core attributes: scale with corecount if per-core
-            # work on a copy so repeated refreshes never re-scale the same shared cached dict
+            # work on a copy so repeated refreshes never modify the same shared cached dict
             # (cache_data can be the same object reused across refreshes; mutating it in place
             # would compound the scaling by corecount on every refresh cycle)
+            v = dict(v)
+            # CRIC can give null or 0 corecount and null catchall; normalize them here, so that users need no guards
+            if not v.get("corecount"):
+                v["corecount"] = 1
+            if v.get("catchall") is None:
+                v["catchall"] = ""
+            # handle per-core attributes: scale with corecount if per-core
             if PandaQueuesDict.use_per_core_attr(v):
-                core_count = v.get("corecount", 1)
+                core_count = v["corecount"]
                 if core_count > 0:
-                    v = dict(v)
                     for attr in self.candidate_per_core_attrs:
                         if attr in v:
                             v[attr] = v[attr] * core_count
