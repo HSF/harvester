@@ -1,7 +1,7 @@
 import copy
 import math
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import polars as pl
 
@@ -30,7 +30,8 @@ pl.Config.set_tbl_hide_dataframe_shape(True)
 pl.Config.set_tbl_hide_column_data_types(True)
 pl.Config.set_tbl_rows(-1)
 pl.Config.set_tbl_cols(-1)
-pl.Config.set_tbl_width_chars(140)
+pl.Config.set_tbl_width_chars(200)
+pl.Config.set_fmt_str_lengths(100)
 pl.Config.set_tbl_cell_numeric_alignment("RIGHT")
 
 
@@ -43,6 +44,40 @@ class QueueLimits:
     queue_limit_memory: int | None
     cores_queue: int
     memory_queue: int
+
+
+# how n_new_workers of a resource type and pilot type was defined, for logging
+@dataclass
+class NewWorkersDecision:
+    # start value of n_new_workers before limits of the queue, and where it came from
+    start: int | None = None
+    start_desc: str = ""
+    # (limit name, description) of the limit that allowed no new worker at all
+    blocked: tuple | None = None
+    # (limit name, description, value before, value after) of each limit that lowered n_new_workers
+    steps: list = field(default_factory=list)
+
+    # cap value by limit, and record the limit if it lowered the value
+    def cap(self, value, limit, name, desc):
+        new_value = min(value, limit)
+        if new_value < value:
+            self.steps.append((name, desc, value, new_value))
+        return new_value
+
+    # names of the limits that lowered n_new_workers
+    def lowered_by(self):
+        if self.blocked is not None:
+            return [self.blocked[0]]
+        return [name for name, _, _, _ in self.steps]
+
+    # one-line description, from the start value to the final value
+    def describe(self, n_final):
+        start_str = "" if self.start is None else f" {self.start} ({self.start_desc})"
+        if self.blocked is not None:
+            return f"n_new_workers{start_str} -> 0, blocked: {self.blocked[1]}"
+        if not self.steps:
+            return f"n_new_workers{start_str} -> {n_final}, not lowered"
+        return f"n_new_workers{start_str} -> {n_final}, lowered by " + "; ".join(f"{desc}: {before} -> {after}" for _, desc, before, after in self.steps)
 
 
 # min of values that are not None
@@ -429,7 +464,7 @@ class WorkerAdjuster:
             )
 
     def _set_initial_new_workers(
-        self, tmp_master_df, tmp_static_num_workers, static_num_workers, queue_name, queue_dict, queue_config, prioritized_pilot_types, tmp_log
+        self, tmp_master_df, tmp_static_num_workers, static_num_workers, queue_name, queue_dict, queue_config, prioritized_pilot_types, queue_tag, tmp_log
     ):
         """Set initial nNewWorkers for pilot types based on activated jobs and activation factor; return them as {(job_type, resource_type, pilot_type): nNewWorkers}."""
         # number of activated jobs and queued workers, as {(job_type, resource_type): {pilot_type: (n_activated_jobs, nQueue)}}
@@ -444,6 +479,7 @@ class WorkerAdjuster:
                     continue
                 # calculate the total number of new workers needed for prioritized pilot types
                 remaining_n_new_workers = total_n_new_workers
+                split_strs = []
                 activate_worker_factor = self.get_activate_worker_factor(queue_name, job_type, resource_type, queue_dict, queue_config)
                 rt_ptype_stats = ptype_stats.get((job_type, resource_type), {})
                 prio_ptype_stats = [val for pilot_type, val in rt_ptype_stats.items() if pilot_type in prioritized_pilot_types]
@@ -464,9 +500,7 @@ class WorkerAdjuster:
                             )["nNewWorkers"] = calculated_n_new_workers
                             remaining_n_new_workers -= calculated_n_new_workers
                             initial_new_workers[(job_type, resource_type, pilot_type)] = calculated_n_new_workers
-                            tmp_log.debug(
-                                f"Set initial nNewWorkers to {calculated_n_new_workers} for queue={queue_name} job_type={job_type} resource_type={resource_type} pilot_type={pilot_type}"
-                            )
+                            split_strs.append(f"{pilot_type}={calculated_n_new_workers} by activated jobs")
                 if remaining_n_new_workers > 0:
                     # allocate remaining n_new_workers to DEFAULT_PILOT_TYPE PR
                     tmp_static_num_workers[queue_name][job_type][resource_type][DEFAULT_PILOT_TYPE]["nNewWorkers"] += remaining_n_new_workers
@@ -475,18 +509,21 @@ class WorkerAdjuster:
                         DEFAULT_PILOT_TYPE, {"nReady": 0, "nRunning": 0, "nQueue": 0, "nNewWorkers": 0}
                     )["nNewWorkers"] = default_n_new_workers
                     initial_new_workers[(job_type, resource_type, DEFAULT_PILOT_TYPE)] = default_n_new_workers
-                    tmp_log.debug(
-                        f"Set remaining nNewWorkers to {remaining_n_new_workers} for queue={queue_name} job_type={job_type} resource_type={resource_type} pilot_type={DEFAULT_PILOT_TYPE}"
-                    )
+                    split_strs.append(f"{DEFAULT_PILOT_TYPE}={remaining_n_new_workers} remaining")
+                tmp_log.debug(
+                    f"{queue_tag}job_type={job_type} resource_type={resource_type}: "
+                    f"panda gives n_new_workers {total_n_new_workers}; split to pilot types: {', '.join(split_strs)}"
+                )
         return initial_new_workers
 
-    def _format_result_dataframe(self, dyn_num_workers, tmp_log):
-        """Format result dataframe for logging."""
+    def _format_result_dataframe(self, dyn_num_workers, adjust_info, hide_queue_name, tmp_log):
+        """Format result dataframe for logging, with the given number of new workers and the limits that lowered it."""
         dyn_num_workers_rows = []
         for qn, job_types in dyn_num_workers.items():
             for job_type, resource_types in job_types.items():
                 for resource_type, pilot_types in resource_types.items():
                     for pilot_type, worker_data in pilot_types.items():
+                        info = adjust_info.get((qn, job_type, resource_type, pilot_type)) or {}
                         dyn_num_workers_rows.append(
                             {
                                 "queue_name": qn,
@@ -496,15 +533,17 @@ class WorkerAdjuster:
                                 "nQueue": worker_data.get("nQueue", 0),
                                 "nReady": worker_data.get("nReady", 0),
                                 "nRunning": worker_data.get("nRunning", 0),
+                                "nNewWorkers_in": info.get("in"),
                                 "nNewWorkers": worker_data.get("nNewWorkers", 0),
+                                "lowered_by": ",".join(info.get("lowered_by") or []) or None,
                             }
                         )
         if dyn_num_workers_rows:
             result_df = (
-                pl.DataFrame(dyn_num_workers_rows)
-                .select(pl.all().exclude(["queue_name"]))
+                pl.DataFrame(dyn_num_workers_rows, infer_schema_length=None)
                 .sort(
                     [
+                        "queue_name",
                         pl.when(pl.col("job_type") == "ANY").then(1).otherwise(0),
                         "job_type",
                         pl.when(pl.col("resource_type") == "ANY").then(1).otherwise(0),
@@ -513,6 +552,7 @@ class WorkerAdjuster:
                         "pilot_type",
                     ]
                 )
+                .select(pl.all().exclude(["queue_name"] if hide_queue_name else []))
             )
             tmp_log.debug(f"result_df:\n{result_df}")
         else:
@@ -586,7 +626,7 @@ class WorkerAdjuster:
         return [core_utils.prod_source_label_to_pilot_type(label) for label in prioritized_pslabels]
 
     # distribute nNewWorkers of pilot type ANY of a queue to pilot types based on activated jobs, then remove pilot type ANY
-    def _distribute_new_workers_to_pilot_types(self, static_num_workers, queue_name, queue_config, queue_dict, job_stats_new_df, tmp_log):
+    def _distribute_new_workers_to_pilot_types(self, static_num_workers, queue_name, queue_config, queue_dict, job_stats_new_df, queue_tag, tmp_log):
         if queue_config is None:
             tmp_log.warning(f"missing queue_config for queue: {queue_name}")
         else:
@@ -609,6 +649,7 @@ class WorkerAdjuster:
                 queue_dict,
                 queue_config,
                 self._get_prioritized_pilot_types(queue_config),
+                queue_tag,
                 tmp_log,
             )
             # show the initial nNewWorkers in master_df
@@ -620,7 +661,7 @@ class WorkerAdjuster:
                     .alias("nNewWorkers")
                 )
             display_master_df = master_df.select(["job_type", "resource_type", "pilot_type", "nQueue", "nReady", "nRunning", "nNewWorkers", "n_activated_jobs"])
-            tmp_log.debug(f"master_df: \n{display_master_df}")
+            tmp_log.debug(f"{queue_tag}master_df: \n{display_master_df}")
         # remove pilot type ANY
         for pilot_type_dict_map in static_num_workers[queue_name].values():
             for pilot_type_dict in pilot_type_dict_map.values():
@@ -648,93 +689,131 @@ class WorkerAdjuster:
             memory_queue=worker_stats_map["queue"]["mem"],
         )
 
-    # calculate the number of new workers of a resource type and pilot type within the limits of the queue
+    # calculate the number of new workers of a resource type and pilot type within the limits of the queue; return the number and its NewWorkersDecision
     def _calculate_n_new_workers(
-        self, queue_name, queue_config, queue_dict, job_type, resource_type, tmp_val, n_new_workers_def, limits, job_stats, rtype_request, tmp_log
+        self,
+        queue_name,
+        queue_config,
+        queue_dict,
+        job_type,
+        resource_type,
+        tmp_val,
+        n_new_workers_def,
+        def_origin,
+        limits,
+        job_stats,
+        rtype_request,
+        slice_tag,
+        tmp_log,
     ):
         n_queue = tmp_val["nQueue"]
         n_ready = tmp_val["nReady"]
         n_running = tmp_val["nRunning"]
+        decision = NewWorkersDecision()
+        if n_new_workers_def is not None:
+            decision.start = n_new_workers_def
+            decision.start_desc = def_origin
         # the limit of queued workers is the one of the whole queue; nQueueLimitWorkerPerRT is not used on purpose
         if n_queue >= limits.n_queue_limit > 0:
             # enough queued workers
-            tmp_log.debug(f"No n_new_workers since n_queue({n_queue})>=n_queue_limit({limits.n_queue_limit})")
-            return 0
+            decision.blocked = ("nQueueLimitWorker", f"nQueue {n_queue} >= nQueueLimitWorker {limits.n_queue_limit}")
+            return 0, decision
         if (n_queue + n_ready + n_running) >= limits.max_workers > 0:
             # enough workers in the system
-            tmp_log.debug(f"No n_new_workers since n_queue({n_queue}) + n_ready({n_ready}) + n_running({n_running}) >= max_workers({limits.max_workers})")
-            return 0
+            decision.blocked = ("maxWorkers", f"nQueue {n_queue} + nReady {n_ready} + nRunning {n_running} >= maxWorkers {limits.max_workers}")
+            return 0, decision
         if limits.queue_limit_cores is not None and limits.cores_queue >= limits.queue_limit_cores:
             # enough queuing cores
-            tmp_log.debug(f"No n_new_workers since cores_queue({limits.cores_queue}) >= queue_limit_cores({limits.queue_limit_cores})")
-            return 0
+            decision.blocked = ("nQueueLimitWorkerCores", f"queued cores {limits.cores_queue} >= nQueueLimitWorkerCores {limits.queue_limit_cores}")
+            return 0, decision
         if limits.queue_limit_memory is not None and limits.memory_queue >= limits.queue_limit_memory:
             # enough queuing memory
-            tmp_log.debug(f"No n_new_workers since memory_queue({limits.memory_queue} MB) >= queue_limit_memory({limits.queue_limit_memory} MB)")
-            return 0
+            decision.blocked = ("nQueueLimitWorkerMemory", f"queued memory {limits.memory_queue} MB >= nQueueLimitWorkerMemory {limits.queue_limit_memory} MB")
+            return 0, decision
 
         # the limit set for the queue, if any
         max_queued_workers = limits.n_queue_limit if limits.n_queue_limit > 0 else None
+        # whether n_queue_limit can lower the start value
+        n_queue_limit_can_lower = True
 
         # Reset the maxQueueWorkers according to particular
         if n_new_workers_def is not None:
             # don't surpass limits given centrally
             max_queued_workers = _min_ignoring_none(n_new_workers_def + n_queue, max_queued_workers)
-        elif queue_config.mapType == "NoJob":
-            # for pull mode, limit to activated jobs
-            if job_stats is None:
-                tmp_log.warning("n_activated not defined, defaulting to configured queue limits")
-            else:
-                # limit the queue to the number of activated jobs to avoid empty pilots
-                no_pilots_when_no_active_jobs = self.get_queue_no_pilots_when_no_active_jobs(queue_name)
-                tmp_n_activated_jobs = (job_stats.get(queue_name) or {}).get("activated")
-                if tmp_n_activated_jobs is None:
-                    # zero job in the queue
-                    tmp_log.debug("no job in queue")
-                    if no_pilots_when_no_active_jobs:
-                        n_activated = 0
-                    else:
-                        n_activated = max(1 - n_queue - n_ready - n_running, 0)
+        elif queue_config.mapType == "NoJob" and job_stats is not None:
+            # for pull mode, limit the queue to the number of activated jobs to avoid empty pilots
+            no_pilots_when_no_active_jobs = self.get_queue_no_pilots_when_no_active_jobs(queue_name)
+            tmp_n_activated_jobs = (job_stats.get(queue_name) or {}).get("activated")
+            if tmp_n_activated_jobs is None:
+                # zero job in the queue
+                if no_pilots_when_no_active_jobs:
+                    n_activated = 0
+                    activated_desc = "no activated job and noPilotsWhenNoActiveJobs"
                 else:
-                    tmp_log.debug(f"available activated panda jobs {tmp_n_activated_jobs}")
-                    activate_worker_factor = self.get_activate_worker_factor(queue_name, job_type, resource_type, queue_dict, queue_config)
-                    # at least one pilot to avoid no activity queues, unless no pilots wanted without activated jobs
-                    if no_pilots_when_no_active_jobs and tmp_n_activated_jobs * activate_worker_factor <= 0:
-                        n_min_pilots = 0
-                    else:
-                        n_min_pilots = 1
-                    n_activated = max(int(tmp_n_activated_jobs * activate_worker_factor), n_min_pilots)
-                tmp_log.debug(f"limiting max_queued_workers to min(n_activated={n_activated}, queue_limit={max_queued_workers})")
-                max_queued_workers = _min_ignoring_none(n_activated, max_queued_workers)
+                    n_activated = max(1 - n_queue - n_ready - n_running, 0)
+                    activated_desc = "no activated job, 1 worker if none in queue"
+            else:
+                activate_worker_factor = self.get_activate_worker_factor(queue_name, job_type, resource_type, queue_dict, queue_config)
+                # at least one pilot to avoid no activity queues, unless no pilots wanted without activated jobs
+                if no_pilots_when_no_active_jobs and tmp_n_activated_jobs * activate_worker_factor <= 0:
+                    n_min_pilots = 0
+                else:
+                    n_min_pilots = 1
+                n_activated = max(int(tmp_n_activated_jobs * activate_worker_factor), n_min_pilots)
+                activated_desc = f"activated jobs {tmp_n_activated_jobs} x factor {activate_worker_factor}, min {n_min_pilots}"
+            decision.start = max(n_activated - n_queue, 0)
+            decision.start_desc = f"by {activated_desc} - nQueue {n_queue}"
+            max_queued_workers = _min_ignoring_none(n_activated, max_queued_workers)
+        else:
+            if queue_config.mapType == "NoJob":
+                tmp_log.warning(f"{slice_tag}: n_activated not defined, defaulting to configured queue limits")
+            # the start value is from queue limits
+            n_queue_limit_can_lower = False
+            if max_queued_workers is None:
+                decision.start_desc = f"by default 1 - nQueue {n_queue}"
+            else:
+                decision.start_desc = f"by nQueueLimitWorker {max_queued_workers} - nQueue {n_queue}"
 
         if max_queued_workers is None:  # no value found, use default value
             max_queued_workers = 1
 
         # new workers
         n_new_workers = max(max_queued_workers - n_queue, 0)
-        tmp_log.debug(f"setting n_new_workers to {n_new_workers} in max_queued_workers calculation")
+        if not n_queue_limit_can_lower:
+            decision.start = n_new_workers
+        elif n_new_workers < decision.start:
+            room = max(limits.n_queue_limit - n_queue, 0)
+            decision.steps.append(("nQueueLimitWorker", f"nQueueLimitWorker {limits.n_queue_limit} room {room}", decision.start, n_new_workers))
         if limits.max_workers > 0:
-            n_new_workers = min(n_new_workers, max(limits.max_workers - n_queue - n_ready - n_running, 0))
-            tmp_log.debug(f"setting n_new_workers to {n_new_workers} to respect max_workers")
+            room = max(limits.max_workers - n_queue - n_ready - n_running, 0)
+            n_new_workers = decision.cap(n_new_workers, room, "maxWorkers", f"maxWorkers {limits.max_workers} room {room}")
         rtype_request_cores, rtype_request_memory = rtype_request
         if limits.queue_limit_cores:
             new_worker_cores_max = max(limits.queue_limit_cores - limits.cores_queue, 0)
-            n_new_workers = min(n_new_workers, math.ceil(new_worker_cores_max / rtype_request_cores))
-            tmp_log.debug(f"setting n_new_workers to {n_new_workers} to respect queue_limit_cores")
+            n_new_workers = decision.cap(
+                n_new_workers,
+                math.ceil(new_worker_cores_max / rtype_request_cores),
+                "nQueueLimitWorkerCores",
+                f"nQueueLimitWorkerCores {limits.queue_limit_cores} room {new_worker_cores_max} cores at {rtype_request_cores} per worker",
+            )
         if limits.queue_limit_memory:
             new_worker_memory_max = max(limits.queue_limit_memory - limits.memory_queue, 0)
-            n_new_workers = min(n_new_workers, math.ceil(new_worker_memory_max / rtype_request_memory))
-            tmp_log.debug(f"setting n_new_workers to {n_new_workers} to respect queue_limit_memory")
+            n_new_workers = decision.cap(
+                n_new_workers,
+                math.ceil(new_worker_memory_max / rtype_request_memory),
+                "nQueueLimitWorkerMemory",
+                f"nQueueLimitWorkerMemory {limits.queue_limit_memory} MB room {new_worker_memory_max} MB at {rtype_request_memory} MB per worker",
+            )
         if queue_config.maxNewWorkersPerCycle > 0:
-            n_new_workers = min(n_new_workers, queue_config.maxNewWorkersPerCycle)
-            tmp_log.debug(f"setting n_new_workers to {n_new_workers} in order to respect maxNewWorkersPerCycle")
+            n_new_workers = decision.cap(
+                n_new_workers, queue_config.maxNewWorkersPerCycle, "maxNewWorkersPerCycle", f"maxNewWorkersPerCycle {queue_config.maxNewWorkersPerCycle}"
+            )
         if self.maxNewWorkers is not None and self.maxNewWorkers > 0:
-            n_new_workers = min(n_new_workers, self.maxNewWorkers)
-            tmp_log.debug(f"setting n_new_workers to {n_new_workers} in order to respect universal maxNewWorkers")
-        return n_new_workers
+            n_new_workers = decision.cap(n_new_workers, self.maxNewWorkers, "maxNewWorkers", f"submitter maxNewWorkers {self.maxNewWorkers}")
+        return n_new_workers, decision
 
     # scale down nNewWorkers of resource types and pilot types of a queue with several job types, so that their sum respects the limits of the queue
-    def _apply_aggregation_limits(self, queue_name, queue_config, queue_num_workers, limits, n_totals, tmp_log):
+    def _apply_aggregation_limits(self, queue_name, queue_config, queue_num_workers, limits, n_totals, queue_tag, adjust_info, tmp_log):
         n_queue_total, n_ready_total, n_running_total = n_totals
         max_new_workers_per_cycle = queue_config.maxNewWorkersPerCycle
         total_new_workers_rts = 0
@@ -744,23 +823,40 @@ class WorkerAdjuster:
                     for pt_val in pt_map.values():
                         total_new_workers_rts += pt_val["nNewWorkers"]
 
-        n_new_workers_max_agg = min(max(limits.n_queue_limit - n_queue_total, 0), max(limits.max_workers - n_queue_total - n_ready_total - n_running_total, 0))
+        # limits of the sum, as (name, value, description); the smallest one is n_new_workers_max_agg
+        agg_limits = [
+            ("nQueueLimitWorker", max(limits.n_queue_limit - n_queue_total, 0), f"nQueueLimitWorker {limits.n_queue_limit} - nQueue {n_queue_total}"),
+            (
+                "maxWorkers",
+                max(limits.max_workers - n_queue_total - n_ready_total - n_running_total, 0),
+                f"maxWorkers {limits.max_workers} - nQueue {n_queue_total} - nReady {n_ready_total} - nRunning {n_running_total}",
+            ),
+        ]
         if max_new_workers_per_cycle >= 0:
-            n_new_workers_max_agg = min(n_new_workers_max_agg, max_new_workers_per_cycle)
+            agg_limits.append(("maxNewWorkersPerCycle", max_new_workers_per_cycle, f"maxNewWorkersPerCycle {max_new_workers_per_cycle}"))
         if self.maxNewWorkers is not None and self.maxNewWorkers > 0:
-            n_new_workers_max_agg = min(n_new_workers_max_agg, self.maxNewWorkers)
+            agg_limits.append(("maxNewWorkers", self.maxNewWorkers, f"submitter maxNewWorkers {self.maxNewWorkers}"))
+        agg_name, n_new_workers_max_agg, agg_desc = min(agg_limits, key=lambda x: x[1])
 
         # not exceeded max
         if total_new_workers_rts <= n_new_workers_max_agg:
+            tmp_log.debug(f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, within max {n_new_workers_max_agg} set by {agg_desc}")
             return
+        tmp_log.debug(
+            f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, more than max {n_new_workers_max_agg} set by {agg_desc}; lowering"
+        )
+        n_new_workers_before = {
+            (job_type, resource_type, pilot_type): pt_val["nNewWorkers"]
+            for job_type, rt_map in queue_num_workers.items()
+            for resource_type, pt_map in rt_map.items()
+            for pilot_type, pt_val in pt_map.items()
+        }
         if n_new_workers_max_agg == 0:
             for rt_map in queue_num_workers.values():
                 for pt_map in rt_map.values():
                     for pt_val in pt_map.values():
                         pt_val["nNewWorkers"] = 0
-            tmp_log.debug("No n_new_workers since n_new_workers_max_agg=0 for UCORE")
         else:
-            tmp_log.debug(f"n_new_workers_max_agg={n_new_workers_max_agg} for UCORE")
             prioritized_pilot_types = self._get_prioritized_pilot_types(queue_config)
             # TODO: needs to be recalculated
             # share n_new_workers_max_agg in proportion to nNewWorkers, as [(resource_type, job_type, pilot_type), n_new_workers_orig, remainder]
@@ -787,18 +883,23 @@ class WorkerAdjuster:
                 queue_num_workers[job_type][resource_type][pilot_type]["nNewWorkers"] += 1
                 _countdown -= 1
         for job_type, rt_map in queue_num_workers.items():
+            if job_type == "ANY":
+                continue
             for resource_type, pt_map in rt_map.items():
-                if job_type == "ANY" or resource_type == "ANY":
-                    continue
                 for pilot_type, pt_val in pt_map.items():
-                    tmp_log.debug(
-                        f"setting n_new_workers to {pt_val['nNewWorkers']} of job_type={job_type} resource_type={resource_type} pilot_type={pilot_type} "
-                        "in order to respect rtype aggregations for UCORE"
-                    )
+                    n_before = n_new_workers_before[(job_type, resource_type, pilot_type)]
+                    if pt_val["nNewWorkers"] < n_before:
+                        tmp_log.debug(
+                            f"{queue_tag}job_type={job_type} resource_type={resource_type} pilot_type={pilot_type}: "
+                            f"n_new_workers {n_before} -> {pt_val['nNewWorkers']}, lowered by the sum over resource types"
+                        )
+                        info = adjust_info.get((queue_name, job_type, resource_type, pilot_type))
+                        if info is not None:
+                            info["lowered_by"].append(f"sum:{agg_name}")
 
     # define nNewWorkers of all resource types and pilot types of a queue in dyn_num_workers, and report to APF monitoring
     def _define_queue_new_workers(
-        self, queue_name, queue_config, queue_dict, queue_num_workers, queue_dyn_num_workers, queue_stat, job_stats, rt_mapper, tmp_log
+        self, queue_name, queue_config, queue_dict, queue_num_workers, queue_dyn_num_workers, queue_stat, job_stats, rt_mapper, queue_tag, adjust_info, tmp_log
     ):
         job_type = DEFAULT_JOB_TYPE
         # checks for the whole queue
@@ -807,12 +908,12 @@ class WorkerAdjuster:
         queue_status = (queue_stat.get(queue_name) or {}).get("status")
         if queue_status in ["offline", "standby", "maintenance"]:
             # the queue is disabled
-            zero_reason = f"status={queue_status}"
+            zero_reason = zero_name = f"status={queue_status}"
             apf_msg = f"Not submitting workers since queue status = {queue_status}"
         elif queue_config is None:
             # protection against not-up-to-date queue config
             tmp_log.warning(f"missing queue_config for queue: {queue_name}")
-            zero_reason = "missing queue_config"
+            zero_reason = zero_name = "missing queue_config"
             apf_msg = "Not submitting workers because of missing queue_config"
         else:
             # check throttler
@@ -821,12 +922,17 @@ class WorkerAdjuster:
                 to_throttle, tmp_msg = throttler.to_be_throttled(queue_config, queue_config_mapper=self.queue_configMapper)
                 if to_throttle:
                     zero_reason = f"{throttler.__class__.__name__}:{tmp_msg}"
+                    zero_name = "throttler"
         if zero_reason is not None:
             # set 0 to num of new workers of all resource types and pilot types
-            for pilot_type_dict in queue_dyn_num_workers[job_type].values():
-                for dyn_val in pilot_type_dict.values():
+            for resource_type, pilot_type_dict in queue_dyn_num_workers[job_type].items():
+                for pilot_type, dyn_val in pilot_type_dict.items():
+                    adjust_info[(queue_name, job_type, resource_type, pilot_type)] = {
+                        "in": self._get_given_n_new_workers(queue_config, pilot_type, dyn_val),
+                        "lowered_by": [zero_name],
+                    }
                     dyn_val["nNewWorkers"] = 0
-            tmp_log.debug(f"set n_new_workers=0 for all resource types and pilot types by {zero_reason}")
+            tmp_log.debug(f"{queue_tag}set n_new_workers=0 for all resource types and pilot types by {zero_reason}")
             self.apf_mon.update_label(queue_name, apf_msg, None if apf_msg else copy.deepcopy(queue_dyn_num_workers))
             return
 
@@ -835,39 +941,85 @@ class WorkerAdjuster:
         # loop over resource types and pilot types to define nNewWorkers
         for resource_type, pilot_type_dict in queue_num_workers[job_type].items():
             for pilot_type, tmp_val in pilot_type_dict.items():
-                tmp_log.debug(
-                    f"Processing queue={queue_name} job_type={job_type} resource_type={resource_type} pilot_type={pilot_type} with static_num_workers={tmp_val}"
-                )
+                slice_tag = f"{queue_tag}job_type={job_type} resource_type={resource_type} pilot_type={pilot_type}"
+                stats_str = f"nQueue={tmp_val['nQueue']} nReady={tmp_val['nReady']} nRunning={tmp_val['nRunning']}"
                 dyn_val = queue_dyn_num_workers[job_type][resource_type][pilot_type]
+                slice_key = (queue_name, job_type, resource_type, pilot_type)
 
                 # check stats
                 if resource_type != "ANY":
                     n_queue_total += tmp_val["nQueue"]
                     n_ready_total += tmp_val["nReady"]
                     n_running_total += tmp_val["nRunning"]
-                n_new_workers_def = None
-                if queue_config.runMode == "slave" or pilot_type != DEFAULT_PILOT_TYPE:
-                    # number of new workers given by panda in slave mode, or set for the pilot type
-                    n_new_workers_def = tmp_val["nNewWorkers"]
+                # number of new workers given by panda in slave mode, or the share by activated jobs for the pilot type
+                n_new_workers_def = self._get_given_n_new_workers(queue_config, pilot_type, tmp_val)
+                def_origin = None
+                if n_new_workers_def is not None:
+                    def_origin = "from panda" if pilot_type == DEFAULT_PILOT_TYPE else "panda share by activated jobs"
                     if n_new_workers_def == 0:
                         dyn_val["nNewWorkers"] = 0
-                        if queue_config.runMode == "slave":
-                            tmp_log.debug("set n_new_workers=0 by panda in slave mode")
-                        else:
-                            tmp_log.debug(f"got n_new_workers=0 for non-{DEFAULT_PILOT_TYPE} pilot_type in self mode; skipped")
+                        adjust_info[slice_key] = {"in": 0, "lowered_by": []}
+                        tmp_log.debug(f"{slice_tag}: {stats_str}; n_new_workers 0 ({def_origin}); skipped")
                         continue
 
                 # define num of new workers based on static site config
                 rtype_request = rt_mapper.calculate_worker_requirements(resource_type, queue_dict)
-                dyn_val["nNewWorkers"] = self._calculate_n_new_workers(
-                    queue_name, queue_config, queue_dict, job_type, resource_type, tmp_val, n_new_workers_def, limits, job_stats, rtype_request, tmp_log
+                n_new_workers, decision = self._calculate_n_new_workers(
+                    queue_name,
+                    queue_config,
+                    queue_dict,
+                    job_type,
+                    resource_type,
+                    tmp_val,
+                    n_new_workers_def,
+                    def_origin,
+                    limits,
+                    job_stats,
+                    rtype_request,
+                    slice_tag,
+                    tmp_log,
                 )
+                dyn_val["nNewWorkers"] = n_new_workers
+                adjust_info[slice_key] = {"in": n_new_workers_def, "lowered_by": decision.lowered_by()}
+                tmp_log.debug(f"{slice_tag}: {stats_str}; {decision.describe(n_new_workers)}")
 
         # adjust n_new_workers for UCORE to let aggregations over rtype respect nQueueLimitWorker and max_workers
         if len(queue_dyn_num_workers) > 1:
-            self._apply_aggregation_limits(queue_name, queue_config, queue_dyn_num_workers, limits, (n_queue_total, n_ready_total, n_running_total), tmp_log)
+            self._apply_aggregation_limits(
+                queue_name, queue_config, queue_dyn_num_workers, limits, (n_queue_total, n_ready_total, n_running_total), queue_tag, adjust_info, tmp_log
+            )
+
+        # total of the queue
+        n_total, n_given_total, n_slices, n_lowered_slices, has_given = 0, 0, 0, 0, False
+        for resource_type, pilot_type_dict in queue_dyn_num_workers[job_type].items():
+            for pilot_type, dyn_val in pilot_type_dict.items():
+                info = adjust_info.get((queue_name, job_type, resource_type, pilot_type))
+                if info is None:
+                    continue
+                n_slices += 1
+                n_total += dyn_val["nNewWorkers"]
+                if info["in"] is not None:
+                    has_given = True
+                    n_given_total += info["in"]
+                if info["lowered_by"]:
+                    n_lowered_slices += 1
+        given_str = f" from {n_given_total} given by panda" if has_given and (queue_config.runMode == "slave" or n_given_total > 0) else ""
+        tmp_log.debug(f"{queue_tag}total n_new_workers {n_total}{given_str}; lowered by limits for {n_lowered_slices} of {n_slices} resource and pilot types")
 
         self.apf_mon.update_label(queue_name, None, copy.deepcopy(queue_dyn_num_workers))
+
+    # number of new workers given for a resource type and pilot type, by panda in slave mode or as the share of a pilot type other than the default;
+    # None if not given
+    @staticmethod
+    def _get_given_n_new_workers(queue_config, pilot_type, val):
+        if queue_config is not None and (queue_config.runMode == "slave" or pilot_type != DEFAULT_PILOT_TYPE):
+            return val["nNewWorkers"]
+        return None
+
+    # tag of a queue in logs, empty if the queue name is the same as the site name already in the log prefix
+    @staticmethod
+    def _get_queue_tag(queue_name, site_name):
+        return "" if queue_name == site_name else f"queue={queue_name} "
 
     # define number of workers to submit based on various information
     def define_num_workers(self, static_num_workers, site_name) -> dict | None:
@@ -883,7 +1035,7 @@ class WorkerAdjuster:
         """
         tmp_log = core_utils.make_logger(_logger, f"site={site_name}", method_name="define_num_workers")
         tmp_log.debug("start")
-        tmp_log.debug(f"static_num_workers: {static_num_workers}")
+        tmp_log.debug(f"static_num_workers (nNewWorkers given by panda in pilot type ANY): {static_num_workers}")
         try:
             static_num_workers = copy.deepcopy(static_num_workers)
             for queue_dict in static_num_workers.values():
@@ -900,14 +1052,20 @@ class WorkerAdjuster:
             # get queue configs
             queue_config_map = {queue_name: self.queue_configMapper.get_queue(queue_name) for queue_name in static_num_workers}
 
+            # tags of queues in logs
+            queue_tag_map = {queue_name: self._get_queue_tag(queue_name, site_name) for queue_name in static_num_workers}
+
             # distribute new workers to pilot types
             for queue_name, queue_config in queue_config_map.items():
                 self._distribute_new_workers_to_pilot_types(
-                    static_num_workers, queue_name, queue_config, panda_queues_dict.get(queue_name, {}), job_stats_new_df, tmp_log
+                    static_num_workers, queue_name, queue_config, panda_queues_dict.get(queue_name, {}), job_stats_new_df, queue_tag_map[queue_name], tmp_log
                 )
 
             # define num of new workers
             dyn_num_workers = copy.deepcopy(static_num_workers)
+            # given number of new workers and limits that lowered it,
+            # as {(queue_name, job_type, resource_type, pilot_type): {"in": int|None, "lowered_by": [str]}}
+            adjust_info = {}
             for queue_name, queue_config in queue_config_map.items():
                 self._define_queue_new_workers(
                     queue_name,
@@ -918,13 +1076,15 @@ class WorkerAdjuster:
                     queue_stat,
                     job_stats,
                     rt_mapper,
+                    queue_tag_map[queue_name],
+                    adjust_info,
                     tmp_log,
                 )
 
             # dump
             tmp_log.debug(f"defined {dyn_num_workers}")
             # print result in table
-            self._format_result_dataframe(dyn_num_workers, tmp_log)
+            self._format_result_dataframe(dyn_num_workers, adjust_info, all(queue_name == site_name for queue_name in dyn_num_workers), tmp_log)
             return dyn_num_workers
         except Exception:
             # dump error
