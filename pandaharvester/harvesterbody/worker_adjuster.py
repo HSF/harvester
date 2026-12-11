@@ -74,12 +74,19 @@ class NewWorkersDecision:
 
     # one-line description, from the start value to the final value
     def describe(self, n_final):
-        start_str = "" if self.start is None else f" {self.start} ({self.start_desc})"
+        if self.start is None:
+            start_str = "n_new_workers=0" if self.blocked is not None else f"n_new_workers={n_final}"
+        else:
+            start_str = f"n_new_workers={self.start} ({self.start_desc})"
         if self.blocked is not None:
-            return f"n_new_workers{start_str} -> 0, blocked: {self.blocked[1]}"
+            if self.start is None or self.start == 0:
+                return f"{start_str} (blocked by {self.blocked[1]})"
+            return f"{start_str} lowered to 0 (blocked by {self.blocked[1]})"
         if not self.steps:
-            return f"n_new_workers{start_str} -> {n_final}, not lowered"
-        return f"n_new_workers{start_str} -> {n_final}, lowered by " + "; ".join(f"{desc}: {before} -> {after}" for _, desc, before, after in self.steps)
+            return f"{start_str} stays"
+        if len(self.steps) == 1:
+            return f"{start_str} lowered to {n_final} (by {self.steps[0][1]})"
+        return f"{start_str} lowered to {n_final} (" + "; ".join(f"by {desc} to {after}" for _, desc, _, after in self.steps) + ")"
 
 
 # class to define number of workers to submit
@@ -504,7 +511,7 @@ class WorkerAdjuster:
                             )["nNewWorkers"] = calculated_n_new_workers
                             remaining_n_new_workers -= calculated_n_new_workers
                             initial_new_workers[(job_type, resource_type, pilot_type)] = calculated_n_new_workers
-                            split_strs.append(f"{pilot_type}={calculated_n_new_workers} by activated jobs")
+                            split_strs.append(f"{pilot_type}={calculated_n_new_workers} (by activated jobs)")
                 if remaining_n_new_workers > 0:
                     # allocate remaining n_new_workers to DEFAULT_PILOT_TYPE PR
                     tmp_static_num_workers[queue_name][job_type][resource_type][DEFAULT_PILOT_TYPE]["nNewWorkers"] += remaining_n_new_workers
@@ -513,10 +520,10 @@ class WorkerAdjuster:
                         DEFAULT_PILOT_TYPE, {"nReady": 0, "nRunning": 0, "nQueue": 0, "nNewWorkers": 0}
                     )["nNewWorkers"] = default_n_new_workers
                     initial_new_workers[(job_type, resource_type, DEFAULT_PILOT_TYPE)] = default_n_new_workers
-                    split_strs.append(f"{DEFAULT_PILOT_TYPE}={remaining_n_new_workers} remaining")
+                    split_strs.append(f"{DEFAULT_PILOT_TYPE}={remaining_n_new_workers} (remaining)")
                 tmp_log.debug(
                     f"{queue_tag}job_type={job_type} resource_type={resource_type}: "
-                    f"panda gives n_new_workers {total_n_new_workers}; split to pilot types: {', '.join(split_strs)}"
+                    f"n_new_workers={total_n_new_workers} (from panda), split to pilot types: {', '.join(split_strs)}"
                 )
         return initial_new_workers
 
@@ -720,19 +727,22 @@ class WorkerAdjuster:
         # the limit of queued workers is the one of the whole queue; nQueueLimitWorkerPerRT is not used on purpose
         if core_utils.has_limit(limits.n_queue_limit) and n_queue >= limits.n_queue_limit:
             # enough queued workers
-            decision.blocked = ("nQueueLimitWorker", f"nQueue {n_queue} >= nQueueLimitWorker {limits.n_queue_limit}")
+            decision.blocked = ("nQueueLimitWorker", f"nQueue({n_queue}) >= nQueueLimitWorker({limits.n_queue_limit})")
             return 0, decision
         if core_utils.has_limit(limits.max_workers) and (n_queue + n_ready + n_running) >= limits.max_workers:
             # enough workers in the system
-            decision.blocked = ("maxWorkers", f"nQueue {n_queue} + nReady {n_ready} + nRunning {n_running} >= maxWorkers {limits.max_workers}")
+            decision.blocked = ("maxWorkers", f"nQueue({n_queue}) + nReady({n_ready}) + nRunning({n_running}) >= maxWorkers({limits.max_workers})")
             return 0, decision
         if core_utils.has_limit(limits.queue_limit_cores) and limits.cores_queue >= limits.queue_limit_cores:
             # enough queuing cores
-            decision.blocked = ("nQueueLimitWorkerCores", f"queued cores {limits.cores_queue} >= nQueueLimitWorkerCores {limits.queue_limit_cores}")
+            decision.blocked = ("nQueueLimitWorkerCores", f"queued cores({limits.cores_queue}) >= nQueueLimitWorkerCores({limits.queue_limit_cores})")
             return 0, decision
         if core_utils.has_limit(limits.queue_limit_memory) and limits.memory_queue >= limits.queue_limit_memory:
             # enough queuing memory
-            decision.blocked = ("nQueueLimitWorkerMemory", f"queued memory {limits.memory_queue} MB >= nQueueLimitWorkerMemory {limits.queue_limit_memory} MB")
+            decision.blocked = (
+                "nQueueLimitWorkerMemory",
+                f"queued memory({limits.memory_queue} MB) >= nQueueLimitWorkerMemory({limits.queue_limit_memory} MB)",
+            )
             return 0, decision
 
         # the limit set for the queue, if any
@@ -752,10 +762,10 @@ class WorkerAdjuster:
                 # zero job in the queue
                 if no_pilots_when_no_active_jobs:
                     n_activated = 0
-                    activated_desc = "no activated job and noPilotsWhenNoActiveJobs"
+                    activated_desc = "no activated job, noPilotsWhenNoActiveJobs"
                 else:
                     n_activated = max(1 - n_queue - n_ready - n_running, 0)
-                    activated_desc = "no activated job, 1 worker if none in queue"
+                    activated_desc = "no activated job, 1 worker if no worker at all"
             else:
                 activate_worker_factor = self.get_activate_worker_factor(queue_name, job_type, resource_type, queue_dict, queue_config)
                 # at least one pilot to avoid no activity queues, unless no pilots wanted without activated jobs
@@ -764,9 +774,9 @@ class WorkerAdjuster:
                 else:
                     n_min_pilots = 1
                 n_activated = max(int(tmp_n_activated_jobs * activate_worker_factor), n_min_pilots)
-                activated_desc = f"activated jobs {tmp_n_activated_jobs} x factor {activate_worker_factor}, min {n_min_pilots}"
+                activated_desc = f"max(activated jobs({tmp_n_activated_jobs}) x factor({activate_worker_factor}), {n_min_pilots}) - nQueue({n_queue})"
             decision.start = max(n_activated - n_queue, 0)
-            decision.start_desc = f"by {activated_desc} - nQueue {n_queue}"
+            decision.start_desc = f"by {activated_desc}"
             max_queued_workers = core_utils.min_limit(n_activated, max_queued_workers)
         else:
             if queue_config.mapType == "NoJob":
@@ -774,9 +784,9 @@ class WorkerAdjuster:
             # the start value is from queue limits
             n_queue_limit_can_lower = False
             if max_queued_workers is None:
-                decision.start_desc = f"by default 1 - nQueue {n_queue}"
+                decision.start_desc = f"by default 1 - nQueue({n_queue})"
             else:
-                decision.start_desc = f"by nQueueLimitWorker {max_queued_workers} - nQueue {n_queue}"
+                decision.start_desc = f"by nQueueLimitWorker({max_queued_workers}) - nQueue({n_queue})"
 
         if max_queued_workers is None:  # no value found, use default value
             max_queued_workers = 1
@@ -786,11 +796,12 @@ class WorkerAdjuster:
         if not n_queue_limit_can_lower:
             decision.start = n_new_workers
         elif n_new_workers < decision.start:
-            room = max(limits.n_queue_limit - n_queue, 0)
-            decision.steps.append(("nQueueLimitWorker", f"nQueueLimitWorker {limits.n_queue_limit} room {room}", decision.start, n_new_workers))
+            decision.steps.append(("nQueueLimitWorker", f"nQueueLimitWorker({limits.n_queue_limit}) - nQueue({n_queue})", decision.start, n_new_workers))
         if core_utils.has_limit(limits.max_workers):
             room = max(limits.max_workers - n_queue - n_ready - n_running, 0)
-            n_new_workers = decision.cap(n_new_workers, room, "maxWorkers", f"maxWorkers {limits.max_workers} room {room}")
+            n_new_workers = decision.cap(
+                n_new_workers, room, "maxWorkers", f"maxWorkers({limits.max_workers}) - nQueue({n_queue}) - nReady({n_ready}) - nRunning({n_running})"
+            )
         rtype_request_cores, rtype_request_memory = rtype_request
         if core_utils.has_limit(limits.queue_limit_cores):
             new_worker_cores_max = max(limits.queue_limit_cores - limits.cores_queue, 0)
@@ -798,7 +809,7 @@ class WorkerAdjuster:
                 n_new_workers,
                 math.ceil(new_worker_cores_max / rtype_request_cores),
                 "nQueueLimitWorkerCores",
-                f"nQueueLimitWorkerCores {limits.queue_limit_cores} room {new_worker_cores_max} cores at {rtype_request_cores} per worker",
+                f"nQueueLimitWorkerCores({limits.queue_limit_cores}) - queued cores({limits.cores_queue}), {rtype_request_cores} cores per worker",
             )
         if core_utils.has_limit(limits.queue_limit_memory):
             new_worker_memory_max = max(limits.queue_limit_memory - limits.memory_queue, 0)
@@ -806,14 +817,14 @@ class WorkerAdjuster:
                 n_new_workers,
                 math.ceil(new_worker_memory_max / rtype_request_memory),
                 "nQueueLimitWorkerMemory",
-                f"nQueueLimitWorkerMemory {limits.queue_limit_memory} MB room {new_worker_memory_max} MB at {rtype_request_memory} MB per worker",
+                f"nQueueLimitWorkerMemory({limits.queue_limit_memory} MB) - queued memory({limits.memory_queue} MB), {rtype_request_memory} MB per worker",
             )
         if core_utils.has_limit(queue_config.maxNewWorkersPerCycle):
             n_new_workers = decision.cap(
-                n_new_workers, queue_config.maxNewWorkersPerCycle, "maxNewWorkersPerCycle", f"maxNewWorkersPerCycle {queue_config.maxNewWorkersPerCycle}"
+                n_new_workers, queue_config.maxNewWorkersPerCycle, "maxNewWorkersPerCycle", f"maxNewWorkersPerCycle({queue_config.maxNewWorkersPerCycle})"
             )
         if core_utils.has_limit(self.maxNewWorkers):
-            n_new_workers = decision.cap(n_new_workers, self.maxNewWorkers, "maxNewWorkers", f"submitter maxNewWorkers {self.maxNewWorkers}")
+            n_new_workers = decision.cap(n_new_workers, self.maxNewWorkers, "maxNewWorkers", f"submitter maxNewWorkers({self.maxNewWorkers})")
         return n_new_workers, decision
 
     # scale down nNewWorkers of resource types and pilot types of a queue with several job types, so that their sum respects the limits of the queue
@@ -831,32 +842,30 @@ class WorkerAdjuster:
         agg_limits = []
         if core_utils.has_limit(limits.n_queue_limit):
             agg_limits.append(
-                ("nQueueLimitWorker", max(limits.n_queue_limit - n_queue_total, 0), f"nQueueLimitWorker {limits.n_queue_limit} - nQueue {n_queue_total}")
+                ("nQueueLimitWorker", max(limits.n_queue_limit - n_queue_total, 0), f"nQueueLimitWorker({limits.n_queue_limit}) - nQueue({n_queue_total})")
             )
         if core_utils.has_limit(limits.max_workers):
             agg_limits.append(
                 (
                     "maxWorkers",
                     max(limits.max_workers - n_queue_total - n_ready_total - n_running_total, 0),
-                    f"maxWorkers {limits.max_workers} - nQueue {n_queue_total} - nReady {n_ready_total} - nRunning {n_running_total}",
+                    f"maxWorkers({limits.max_workers}) - nQueue({n_queue_total}) - nReady({n_ready_total}) - nRunning({n_running_total})",
                 )
             )
         if core_utils.has_limit(max_new_workers_per_cycle):
-            agg_limits.append(("maxNewWorkersPerCycle", max_new_workers_per_cycle, f"maxNewWorkersPerCycle {max_new_workers_per_cycle}"))
+            agg_limits.append(("maxNewWorkersPerCycle", max_new_workers_per_cycle, f"maxNewWorkersPerCycle({max_new_workers_per_cycle})"))
         if core_utils.has_limit(self.maxNewWorkers):
-            agg_limits.append(("maxNewWorkers", self.maxNewWorkers, f"submitter maxNewWorkers {self.maxNewWorkers}"))
+            agg_limits.append(("maxNewWorkers", self.maxNewWorkers, f"submitter maxNewWorkers({self.maxNewWorkers})"))
         if not agg_limits:
-            tmp_log.debug(f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, with no limit on the sum")
+            tmp_log.debug(f"{queue_tag}n_new_workers(all_rtypes)={total_new_workers_rts} (no limit on the sum)")
             return
         agg_name, n_new_workers_max_agg, agg_desc = min(agg_limits, key=lambda x: x[1])
 
         # not exceeded max
         if total_new_workers_rts <= n_new_workers_max_agg:
-            tmp_log.debug(f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, within max {n_new_workers_max_agg} set by {agg_desc}")
+            tmp_log.debug(f"{queue_tag}n_new_workers(all_rtypes)={total_new_workers_rts}, within max={n_new_workers_max_agg} (set by {agg_desc})")
             return
-        tmp_log.debug(
-            f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, more than max {n_new_workers_max_agg} set by {agg_desc}; lowering"
-        )
+        tmp_log.debug(f"{queue_tag}n_new_workers(all_rtypes)={total_new_workers_rts}, more than max={n_new_workers_max_agg} (set by {agg_desc}); lowering")
         n_new_workers_before = {
             (job_type, resource_type, pilot_type): pt_val["nNewWorkers"]
             for job_type, rt_map in queue_num_workers.items()
@@ -903,7 +912,7 @@ class WorkerAdjuster:
                     if pt_val["nNewWorkers"] < n_before:
                         tmp_log.debug(
                             f"{queue_tag}job_type={job_type} resource_type={resource_type} pilot_type={pilot_type}: "
-                            f"n_new_workers {n_before} -> {pt_val['nNewWorkers']}, lowered by the sum over resource types"
+                            f"n_new_workers={n_before} lowered to {pt_val['nNewWorkers']} (by max of all_rtypes)"
                         )
                         info = adjust_info.get((queue_name, job_type, resource_type, pilot_type))
                         if info is not None:
@@ -944,7 +953,7 @@ class WorkerAdjuster:
                         "lowered_by": [zero_name],
                     }
                     dyn_val["nNewWorkers"] = 0
-            tmp_log.debug(f"{queue_tag}set n_new_workers=0 for all resource types and pilot types by {zero_reason}")
+            tmp_log.debug(f"{queue_tag}n_new_workers=0 for all resource and pilot types (by {zero_reason})")
             self.apf_mon.update_label(queue_name, apf_msg, None if apf_msg else copy.deepcopy(queue_dyn_num_workers))
             return
 
@@ -971,7 +980,7 @@ class WorkerAdjuster:
                     if n_new_workers_def == 0:
                         dyn_val["nNewWorkers"] = 0
                         adjust_info[slice_key] = {"in": 0, "lowered_by": []}
-                        tmp_log.debug(f"{slice_tag}: {stats_str}; n_new_workers 0 ({def_origin}); skipped")
+                        tmp_log.debug(f"{slice_tag}: {stats_str}; n_new_workers=0 ({def_origin}) stays")
                         continue
 
                 # define num of new workers based on static site config
@@ -1015,8 +1024,12 @@ class WorkerAdjuster:
                     n_given_total += info["in"]
                 if info["lowered_by"]:
                     n_lowered_slices += 1
-        given_str = f" from {n_given_total} given by panda" if has_given and (queue_config.runMode == "slave" or n_given_total > 0) else ""
-        tmp_log.debug(f"{queue_tag}total n_new_workers {n_total}{given_str}; lowered by limits for {n_lowered_slices} of {n_slices} resource and pilot types")
+        given_str = f"{n_given_total} given by panda; " if has_given and (queue_config.runMode == "slave" or n_given_total > 0) else ""
+        if n_lowered_slices > 0:
+            lowered_str = f"lowered by limits for {n_lowered_slices} of {n_slices} resource and pilot types"
+        else:
+            lowered_str = f"within limits for all {n_slices} resource and pilot types"
+        tmp_log.debug(f"{queue_tag}n_new_workers(total)={n_total} ({given_str}{lowered_str})")
 
         self.apf_mon.update_label(queue_name, None, copy.deepcopy(queue_dyn_num_workers))
 
