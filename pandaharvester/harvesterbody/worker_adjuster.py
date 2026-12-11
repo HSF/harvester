@@ -48,6 +48,19 @@ class QueueLimits:
     memory_queue: int
 
 
+# short names of limits in column lowered_by of result_df, with their meanings shown in a legend below the table
+LIMIT_SHORT_NAMES = {
+    "nQueueLimitWorker": ("nQLW", "nQueueLimitWorker"),
+    "nQueueLimitWorkerCores": ("nQLWCores", "nQueueLimitWorkerCores"),
+    "nQueueLimitWorkerMemory": ("nQLWMem", "nQueueLimitWorkerMemory"),
+    "maxWorkers": ("maxW", "maxWorkers"),
+    "maxNewWorkersPerCycle": ("maxNWPC", "maxNewWorkersPerCycle"),
+    "maxNewWorkers": ("maxNW", "[submitter] maxNewWorkers"),
+}
+# prefix of a limit on the sum over resource types in column lowered_by of result_df
+SUM_LIMIT_PREFIX = "sum:"
+
+
 # how n_new_workers of a resource type and pilot type was defined, for logging
 @dataclass
 class NewWorkersDecision:
@@ -530,6 +543,22 @@ class WorkerAdjuster:
     def _format_result_dataframe(self, dyn_num_workers, adjust_info, hide_queue_name, tmp_log):
         """Format result dataframe for logging, with the given number of new workers and the limits that lowered it."""
         dyn_num_workers_rows = []
+        # short names used in column lowered_by, for the legend
+        used_short_names = {}
+        has_sum_limit = False
+
+        def _shorten(name):
+            nonlocal has_sum_limit
+            prefix = ""
+            if name.startswith(SUM_LIMIT_PREFIX):
+                has_sum_limit = True
+                prefix, name = SUM_LIMIT_PREFIX, name[len(SUM_LIMIT_PREFIX) :]
+            if name in LIMIT_SHORT_NAMES:
+                short_name, long_name = LIMIT_SHORT_NAMES[name]
+                used_short_names[short_name] = long_name
+                name = short_name
+            return prefix + name
+
         for qn, job_types in dyn_num_workers.items():
             for job_type, resource_types in job_types.items():
                 for resource_type, pilot_types in resource_types.items():
@@ -544,9 +573,9 @@ class WorkerAdjuster:
                                 "nQueue": worker_data.get("nQueue", 0),
                                 "nReady": worker_data.get("nReady", 0),
                                 "nRunning": worker_data.get("nRunning", 0),
-                                "nNewWorkers_in": info.get("in"),
+                                "nNew_orig": info.get("in"),
                                 "nNewWorkers": worker_data.get("nNewWorkers", 0),
-                                "lowered_by": ",".join(info.get("lowered_by") or []) or None,
+                                "lowered_by": ",".join(_shorten(name) for name in info.get("lowered_by") or []),
                             }
                         )
         if dyn_num_workers_rows:
@@ -565,7 +594,11 @@ class WorkerAdjuster:
                 )
                 .select(pl.all().exclude(["queue_name"] if hide_queue_name else []))
             )
-            tmp_log.debug(f"result_df:\n{result_df}")
+            legend_items = [f"{short_name}={long_name}" for short_name, long_name in sorted(used_short_names.items())]
+            if has_sum_limit:
+                legend_items.append(f"{SUM_LIMIT_PREFIX}X=limit X on the sum over resource types")
+            legend_str = f"\nlowered_by: {', '.join(legend_items)}" if legend_items else ""
+            tmp_log.debug(f"result_df:\n{result_df}{legend_str}")
         else:
             tmp_log.debug("result_df: nothing to display")
 
@@ -916,7 +949,7 @@ class WorkerAdjuster:
                         )
                         info = adjust_info.get((queue_name, job_type, resource_type, pilot_type))
                         if info is not None:
-                            info["lowered_by"].append(f"sum:{agg_name}")
+                            info["lowered_by"].append(f"{SUM_LIMIT_PREFIX}{agg_name}")
 
     # define nNewWorkers of all resource types and pilot types of a queue in dyn_num_workers, and report to APF monitoring
     def _define_queue_new_workers(
