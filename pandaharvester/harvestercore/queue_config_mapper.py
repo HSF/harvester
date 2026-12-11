@@ -74,9 +74,11 @@ class QueueConfig(object):
         self.zipPerMB = None
         self.siteName = ""
         self.siteFamily = ""
+        # 0 on purpose, so that no worker is submitted until maxWorkers is configured
         self.maxWorkers = 0
         self.nNewWorkers = 0
-        self.maxNewWorkersPerCycle = 0
+        # None (not set) for not considered
+        self.maxNewWorkersPerCycle = None
         self.noHeartbeat = ""
         self.runMode = "self"
         self.resourceType = PandaQueueSpec.RT_catchall
@@ -205,6 +207,17 @@ class QueueConfigMapper(metaclass=SingletonWithID):
             "nQueueLimitJobCores",
             "nQueueLimitJobCoresRatio",
             "nQueueLimitJobCoresMin",
+        ]
+    )
+    # limit attributes where -1 or "unlimited" means no limit; all limit attributes are ints >= 0 or None if not set
+    unlimitable_limit_attrs = set(
+        [
+            "maxWorkers",
+            "maxNewWorkersPerCycle",
+            "nQueueLimitWorker",
+            "nQueueLimitWorkerMax",
+            "nQueueLimitWorkerCores",
+            "nQueueLimitWorkerMemory",
         ]
     )
     updatable_plugin_attrs = set(
@@ -688,34 +701,49 @@ class QueueConfigMapper(metaclass=SingletonWithID):
                     if queueConfig.mapType != WorkSpec.MT_NoJob:
                         for attName in ["nQueueLimitWorkerRatio", "nQueueLimitWorkerMin"]:
                             setattr(queueConfig, attName, None)
-                    # sanity for worker and job limit attributes
+                    # sanity for worker and job limit attributes; None means not set
                     for key in self.queue_limit_attrs:
                         val = getattr(queueConfig, key, None)
-                        if val is not None:
-                            if not isinstance(val, int):
-                                setattr(queueConfig, key, None)
-                            elif val < 0:
-                                setattr(queueConfig, key, 0)
-                    if getattr(queueConfig, "maxWorkers", None) is None:
+                        if val is None:
+                            continue
+                        try:
+                            if key in self.unlimitable_limit_attrs:
+                                new_val = core_utils.parse_limit(val)
+                            elif isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                                raise ValueError(f"invalid value {val!r}; use an int >= 0")
+                            else:
+                                new_val = val
+                        except ValueError as e:
+                            # ratios and minimums are unset, and limits are 0, so that a bad value never allows more
+                            new_val = None if key.endswith(("Ratio", "Min")) else 0
+                            mainLog.error(f"queue {queueName} has bad {key}: {e}; set to {new_val}")
+                        setattr(queueConfig, key, new_val)
+                    # no worker until maxWorkers is set
+                    if queueConfig.maxWorkers is None:
                         queueConfig.maxWorkers = 0
+                    # limits are capped by maxWorkers; min_limit ignores unlimited and not set ones
                     if getattr(queueConfig, "nQueueLimitWorker", None) is not None and getattr(queueConfig, "nQueueLimitWorkerMax", None) is not None:
-                        max_queue_workers = min(queueConfig.nQueueLimitWorker, queueConfig.nQueueLimitWorkerMax, queueConfig.maxWorkers)
+                        max_queue_workers = core_utils.min_limit(queueConfig.nQueueLimitWorker, queueConfig.nQueueLimitWorkerMax, queueConfig.maxWorkers)
                         queueConfig.nQueueLimitWorker = max_queue_workers
                         queueConfig.nQueueLimitWorkerMax = max_queue_workers
                     elif getattr(queueConfig, "nQueueLimitWorker", None) is not None:
-                        queueConfig.nQueueLimitWorker = min(queueConfig.nQueueLimitWorker, queueConfig.maxWorkers)
+                        queueConfig.nQueueLimitWorker = core_utils.min_limit(queueConfig.nQueueLimitWorker, queueConfig.maxWorkers)
                     elif getattr(queueConfig, "nQueueLimitWorkerMax", None) is not None:
-                        queueConfig.nQueueLimitWorkerMax = min(queueConfig.nQueueLimitWorkerMax, queueConfig.maxWorkers)
+                        queueConfig.nQueueLimitWorkerMax = core_utils.min_limit(queueConfig.nQueueLimitWorkerMax, queueConfig.maxWorkers)
                         queueConfig.nQueueLimitWorker = queueConfig.nQueueLimitWorkerMax
                     if getattr(queueConfig, "nQueueLimitWorkerMin", None) is not None and getattr(queueConfig, "nQueueLimitWorker", None) is not None:
-                        queueConfig.nQueueLimitWorkerMin = min(queueConfig.nQueueLimitWorkerMin, queueConfig.nQueueLimitWorker, queueConfig.maxWorkers)
+                        queueConfig.nQueueLimitWorkerMin = core_utils.min_limit(
+                            queueConfig.nQueueLimitWorkerMin, queueConfig.nQueueLimitWorker, queueConfig.maxWorkers
+                        )
                     if getattr(queueConfig, "nQueueLimitWorkerCoresMin", None) is not None and getattr(queueConfig, "nQueueLimitWorkerCores", None) is not None:
-                        queueConfig.nQueueLimitWorkerCoresMin = min(queueConfig.nQueueLimitWorkerCoresMin, queueConfig.nQueueLimitWorkerCores)
+                        queueConfig.nQueueLimitWorkerCoresMin = core_utils.min_limit(queueConfig.nQueueLimitWorkerCoresMin, queueConfig.nQueueLimitWorkerCores)
                     if (
                         getattr(queueConfig, "nQueueLimitWorkerMemoryMin", None) is not None
                         and getattr(queueConfig, "nQueueLimitWorkerMemory", None) is not None
                     ):
-                        queueConfig.nQueueLimitWorkerMemoryMin = min(queueConfig.nQueueLimitWorkerMemoryMin, queueConfig.nQueueLimitWorkerMemory)
+                        queueConfig.nQueueLimitWorkerMemoryMin = core_utils.min_limit(
+                            queueConfig.nQueueLimitWorkerMemoryMin, queueConfig.nQueueLimitWorkerMemory
+                        )
                     if getattr(queueConfig, "nQueueLimitJob", None) is not None and getattr(queueConfig, "nQueueLimitJobMax", None) is not None:
                         max_queue_jobs = min(queueConfig.nQueueLimitJob, queueConfig.nQueueLimitJobMax)
                         queueConfig.nQueueLimitJob = max_queue_jobs

@@ -23,6 +23,8 @@ _logger = core_utils.setup_logger("worker_adjuster")
 DEFAULT_JOB_TYPE = "managed"
 DEFAULT_PILOT_TYPE = "PR"
 DEFAULT_PRIORITIZED_PROD_SOURCE_LABELS = ["rc_alrb"]
+# default of maxNewWorkers in [submitter], the max number of new workers per queue and cycle
+DEFAULT_MAX_NEW_WORKERS = 1000
 
 # polars config
 pl.Config.set_ascii_tables(True)
@@ -35,11 +37,11 @@ pl.Config.set_fmt_str_lengths(100)
 pl.Config.set_tbl_cell_numeric_alignment("RIGHT")
 
 
-# limits and current usage of a queue
+# limits and current usage of a queue; a limit is UNLIMITED (-1) for no limit, or None if not set and not considered
 @dataclass
 class QueueLimits:
-    max_workers: int
-    n_queue_limit: int
+    max_workers: int | None
+    n_queue_limit: int | None
     queue_limit_cores: int | None
     queue_limit_memory: int | None
     cores_queue: int
@@ -80,11 +82,6 @@ class NewWorkersDecision:
         return f"n_new_workers{start_str} -> {n_final}, lowered by " + "; ".join(f"{desc}: {before} -> {after}" for _, desc, before, after in self.steps)
 
 
-# min of values that are not None
-def _min_ignoring_none(*values):
-    return min(value for value in values if value is not None)
-
-
 # class to define number of workers to submit
 class WorkerAdjuster:
     # constructor
@@ -95,7 +92,14 @@ class WorkerAdjuster:
         self.dbProxy = DBProxy()
         self.throttlerMap = dict()
         self.apf_mon = Apfmon(self.queue_configMapper)
-        self.maxNewWorkers = getattr(harvester_config.submitter, "maxNewWorkers", None)
+        # universal limit of new workers per queue and cycle; UNLIMITED (-1) for no limit
+        try:
+            self.maxNewWorkers = core_utils.parse_limit(getattr(harvester_config.submitter, "maxNewWorkers", None))
+        except ValueError as e:
+            tmp_log.error(f"bad maxNewWorkers in [submitter]: {e}; set to 0")
+            self.maxNewWorkers = 0
+        if self.maxNewWorkers is None:
+            self.maxNewWorkers = DEFAULT_MAX_NEW_WORKERS
         try:
             if harvester_config.submitter.activateWorkerFactor == "auto":
                 self.activate_worker_factor = "auto"
@@ -681,8 +685,8 @@ class WorkerAdjuster:
     def _get_queue_limits(self, queue_name, queue_config):
         worker_limits_dict, worker_stats_map = self.dbProxy.get_worker_limits(queue_name, queue_config)
         return QueueLimits(
-            max_workers=worker_limits_dict.get("maxWorkers", 0),
-            n_queue_limit=worker_limits_dict.get("nQueueLimitWorker", 0),
+            max_workers=worker_limits_dict.get("maxWorkers"),
+            n_queue_limit=worker_limits_dict.get("nQueueLimitWorker"),
             queue_limit_cores=worker_limits_dict.get("nQueueWorkerCores"),
             queue_limit_memory=worker_limits_dict.get("nQueueWorkerMemory"),
             cores_queue=worker_stats_map["queue"]["core"],
@@ -714,32 +718,32 @@ class WorkerAdjuster:
             decision.start = n_new_workers_def
             decision.start_desc = def_origin
         # the limit of queued workers is the one of the whole queue; nQueueLimitWorkerPerRT is not used on purpose
-        if n_queue >= limits.n_queue_limit > 0:
+        if core_utils.has_limit(limits.n_queue_limit) and n_queue >= limits.n_queue_limit:
             # enough queued workers
             decision.blocked = ("nQueueLimitWorker", f"nQueue {n_queue} >= nQueueLimitWorker {limits.n_queue_limit}")
             return 0, decision
-        if (n_queue + n_ready + n_running) >= limits.max_workers > 0:
+        if core_utils.has_limit(limits.max_workers) and (n_queue + n_ready + n_running) >= limits.max_workers:
             # enough workers in the system
             decision.blocked = ("maxWorkers", f"nQueue {n_queue} + nReady {n_ready} + nRunning {n_running} >= maxWorkers {limits.max_workers}")
             return 0, decision
-        if limits.queue_limit_cores is not None and limits.cores_queue >= limits.queue_limit_cores:
+        if core_utils.has_limit(limits.queue_limit_cores) and limits.cores_queue >= limits.queue_limit_cores:
             # enough queuing cores
             decision.blocked = ("nQueueLimitWorkerCores", f"queued cores {limits.cores_queue} >= nQueueLimitWorkerCores {limits.queue_limit_cores}")
             return 0, decision
-        if limits.queue_limit_memory is not None and limits.memory_queue >= limits.queue_limit_memory:
+        if core_utils.has_limit(limits.queue_limit_memory) and limits.memory_queue >= limits.queue_limit_memory:
             # enough queuing memory
             decision.blocked = ("nQueueLimitWorkerMemory", f"queued memory {limits.memory_queue} MB >= nQueueLimitWorkerMemory {limits.queue_limit_memory} MB")
             return 0, decision
 
         # the limit set for the queue, if any
-        max_queued_workers = limits.n_queue_limit if limits.n_queue_limit > 0 else None
+        max_queued_workers = limits.n_queue_limit if core_utils.has_limit(limits.n_queue_limit) else None
         # whether n_queue_limit can lower the start value
         n_queue_limit_can_lower = True
 
         # Reset the maxQueueWorkers according to particular
         if n_new_workers_def is not None:
             # don't surpass limits given centrally
-            max_queued_workers = _min_ignoring_none(n_new_workers_def + n_queue, max_queued_workers)
+            max_queued_workers = core_utils.min_limit(n_new_workers_def + n_queue, max_queued_workers)
         elif queue_config.mapType == "NoJob" and job_stats is not None:
             # for pull mode, limit the queue to the number of activated jobs to avoid empty pilots
             no_pilots_when_no_active_jobs = self.get_queue_no_pilots_when_no_active_jobs(queue_name)
@@ -763,7 +767,7 @@ class WorkerAdjuster:
                 activated_desc = f"activated jobs {tmp_n_activated_jobs} x factor {activate_worker_factor}, min {n_min_pilots}"
             decision.start = max(n_activated - n_queue, 0)
             decision.start_desc = f"by {activated_desc} - nQueue {n_queue}"
-            max_queued_workers = _min_ignoring_none(n_activated, max_queued_workers)
+            max_queued_workers = core_utils.min_limit(n_activated, max_queued_workers)
         else:
             if queue_config.mapType == "NoJob":
                 tmp_log.warning(f"{slice_tag}: n_activated not defined, defaulting to configured queue limits")
@@ -784,11 +788,11 @@ class WorkerAdjuster:
         elif n_new_workers < decision.start:
             room = max(limits.n_queue_limit - n_queue, 0)
             decision.steps.append(("nQueueLimitWorker", f"nQueueLimitWorker {limits.n_queue_limit} room {room}", decision.start, n_new_workers))
-        if limits.max_workers > 0:
+        if core_utils.has_limit(limits.max_workers):
             room = max(limits.max_workers - n_queue - n_ready - n_running, 0)
             n_new_workers = decision.cap(n_new_workers, room, "maxWorkers", f"maxWorkers {limits.max_workers} room {room}")
         rtype_request_cores, rtype_request_memory = rtype_request
-        if limits.queue_limit_cores:
+        if core_utils.has_limit(limits.queue_limit_cores):
             new_worker_cores_max = max(limits.queue_limit_cores - limits.cores_queue, 0)
             n_new_workers = decision.cap(
                 n_new_workers,
@@ -796,7 +800,7 @@ class WorkerAdjuster:
                 "nQueueLimitWorkerCores",
                 f"nQueueLimitWorkerCores {limits.queue_limit_cores} room {new_worker_cores_max} cores at {rtype_request_cores} per worker",
             )
-        if limits.queue_limit_memory:
+        if core_utils.has_limit(limits.queue_limit_memory):
             new_worker_memory_max = max(limits.queue_limit_memory - limits.memory_queue, 0)
             n_new_workers = decision.cap(
                 n_new_workers,
@@ -804,11 +808,11 @@ class WorkerAdjuster:
                 "nQueueLimitWorkerMemory",
                 f"nQueueLimitWorkerMemory {limits.queue_limit_memory} MB room {new_worker_memory_max} MB at {rtype_request_memory} MB per worker",
             )
-        if queue_config.maxNewWorkersPerCycle > 0:
+        if core_utils.has_limit(queue_config.maxNewWorkersPerCycle):
             n_new_workers = decision.cap(
                 n_new_workers, queue_config.maxNewWorkersPerCycle, "maxNewWorkersPerCycle", f"maxNewWorkersPerCycle {queue_config.maxNewWorkersPerCycle}"
             )
-        if self.maxNewWorkers is not None and self.maxNewWorkers > 0:
+        if core_utils.has_limit(self.maxNewWorkers):
             n_new_workers = decision.cap(n_new_workers, self.maxNewWorkers, "maxNewWorkers", f"submitter maxNewWorkers {self.maxNewWorkers}")
         return n_new_workers, decision
 
@@ -824,18 +828,26 @@ class WorkerAdjuster:
                         total_new_workers_rts += pt_val["nNewWorkers"]
 
         # limits of the sum, as (name, value, description); the smallest one is n_new_workers_max_agg
-        agg_limits = [
-            ("nQueueLimitWorker", max(limits.n_queue_limit - n_queue_total, 0), f"nQueueLimitWorker {limits.n_queue_limit} - nQueue {n_queue_total}"),
-            (
-                "maxWorkers",
-                max(limits.max_workers - n_queue_total - n_ready_total - n_running_total, 0),
-                f"maxWorkers {limits.max_workers} - nQueue {n_queue_total} - nReady {n_ready_total} - nRunning {n_running_total}",
-            ),
-        ]
-        if max_new_workers_per_cycle >= 0:
+        agg_limits = []
+        if core_utils.has_limit(limits.n_queue_limit):
+            agg_limits.append(
+                ("nQueueLimitWorker", max(limits.n_queue_limit - n_queue_total, 0), f"nQueueLimitWorker {limits.n_queue_limit} - nQueue {n_queue_total}")
+            )
+        if core_utils.has_limit(limits.max_workers):
+            agg_limits.append(
+                (
+                    "maxWorkers",
+                    max(limits.max_workers - n_queue_total - n_ready_total - n_running_total, 0),
+                    f"maxWorkers {limits.max_workers} - nQueue {n_queue_total} - nReady {n_ready_total} - nRunning {n_running_total}",
+                )
+            )
+        if core_utils.has_limit(max_new_workers_per_cycle):
             agg_limits.append(("maxNewWorkersPerCycle", max_new_workers_per_cycle, f"maxNewWorkersPerCycle {max_new_workers_per_cycle}"))
-        if self.maxNewWorkers is not None and self.maxNewWorkers > 0:
+        if core_utils.has_limit(self.maxNewWorkers):
             agg_limits.append(("maxNewWorkers", self.maxNewWorkers, f"submitter maxNewWorkers {self.maxNewWorkers}"))
+        if not agg_limits:
+            tmp_log.debug(f"{queue_tag}n_new_workers {total_new_workers_rts} summed over resource types, with no limit on the sum")
+            return
         agg_name, n_new_workers_max_agg, agg_desc = min(agg_limits, key=lambda x: x[1])
 
         # not exceeded max

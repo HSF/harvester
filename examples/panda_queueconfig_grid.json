@@ -1,7 +1,7 @@
 {
 	"PULL_MODEL": {
 		"prodSourceLabel": "managed",
-		"nQueueLimitWorker": 0,
+		"nQueueLimitWorker": -1,
 		"runMode": "slave",
 		"mapType": "NoJob",
 		"preparator": {

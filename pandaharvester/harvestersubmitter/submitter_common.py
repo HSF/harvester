@@ -142,7 +142,11 @@ def get_ce_weighting(
     n_ce = len(ce_endpoint_list)
     worker_limits_dict, worker_ce_stats_dict, worker_ce_backend_throughput_dict, time_window, n_new_workers = worker_ce_all_tuple
     N = float(n_ce)
-    Q = float(worker_limits_dict["nQueueLimitWorker"])
+    # total number of current queuing workers
+    total_Q = float(sum(worker_ce_stats_dict[_k]["submitted"] for _k in worker_ce_stats_dict))
+    # limit of queuing workers; the current number if unlimited (-1) or not set
+    n_queue_limit = worker_limits_dict["nQueueLimitWorker"]
+    Q = total_Q if n_queue_limit is None or n_queue_limit < 0 else float(n_queue_limit)
     # W = float(worker_limits_dict["maxWorkers"])
     Q_good_init = float(
         sum(worker_ce_backend_throughput_dict[_ce][_st] for _st in ("submitted", "running", "finished") for _ce in worker_ce_backend_throughput_dict)
@@ -154,7 +158,6 @@ def get_ce_weighting(
     target_Q = Q + n_new_workers
     if is_slave_queue:
         # take total number of current queuing if slave queue
-        total_Q = sum((float(worker_ce_stats_dict[_k]["submitted"]) for _k in worker_ce_stats_dict))
         target_Q = min(total_Q, Q) + n_new_workers
 
     def _get_thruput(_ce_endpoint):  # inner function
@@ -265,6 +268,15 @@ def choose_ce(weighting):
         return None
 
 
+# string of a limit to display; -1 means no limit, None not set
+def _limit_str(limit):
+    if limit is None:
+        return "unset"
+    if limit < 0:
+        return "unlimited"
+    return str(int(limit))
+
+
 # Get better string to display the statistics and weighting of CEs
 def get_ce_stats_weighting_display(ce_list, worker_ce_all_tuple, ce_weighting, fairshare_percent=None):
     worker_limits_dict, worker_ce_stats_dict, worker_ce_backend_throughput_dict, time_window, n_new_workers = worker_ce_all_tuple
@@ -272,8 +284,8 @@ def get_ce_stats_weighting_display(ce_list, worker_ce_all_tuple, ce_weighting, f
     worker_ce_stats_dict_sub_default = {"submitted": 0, "running": 0}
     worker_ce_backend_throughput_dict_sub_default = {"submitted": 0, "running": 0, "finished": 0}
     general_str = (
-        f"maxWorkers={int(worker_limits_dict.get('maxWorkers'))} "
-        f"nQueueLimitWorker={int(worker_limits_dict.get('nQueueLimitWorker'))} "
+        f"maxWorkers={_limit_str(worker_limits_dict.get('maxWorkers'))} "
+        f"nQueueLimitWorker={_limit_str(worker_limits_dict.get('nQueueLimitWorker'))} "
         f"nNewWorkers={int(n_new_workers)} "
         f"target_Q={int(target_Q)} "
         f"hist_timeWindow={int(time_window)} "

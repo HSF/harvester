@@ -353,7 +353,7 @@ minSubmissionInterval = 0
 # sleep interval in sec
 sleepTime = 60
 
-# max number of workers per queue to try in one cycle
+# max number of workers per queue to try in one cycle (1000 if not set); -1 or unlimited for no limit, 0 for no new worker
 maxNewWorkers = 1000
 
 # respect sleep time

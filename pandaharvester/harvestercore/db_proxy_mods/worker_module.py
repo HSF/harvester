@@ -21,6 +21,7 @@ from pandaharvester.harvestercore.db_proxy_mods.base_module import (
 from pandaharvester.harvestercore.file_spec import FileSpec
 from pandaharvester.harvestercore.job_spec import JobSpec
 from pandaharvester.harvestercore.job_worker_relation_spec import JobWorkerRelationSpec
+from pandaharvester.harvestercore.panda_queue_spec import PandaQueueSpec
 from pandaharvester.harvestercore.work_spec import WorkSpec
 from pandaharvester.harvestercore.worker_check_spec import WorkerCheckSpec
 
@@ -85,10 +86,16 @@ class WorkerModule(BaseModule):
         sqlNW = f"SELECT DISTINCT t.workerID FROM {jobWorkerTableName} t, {workTableName} w "
         sqlNW += "WHERE t.PandaID=:pandaID AND w.workerID=t.workerID "
         sqlNW += "AND w.status IN (:st_submitted,:st_running,:st_idle) "
-        # sql to decrement nNewWorkers
-        sqlDN = f"UPDATE {pandaQueueTableName} "
-        sqlDN += "SET nNewWorkers=nNewWorkers-1 "
-        sqlDN += "WHERE queueName=:queueName AND nNewWorkers IS NOT NULL AND nNewWorkers>0 "
+        # sql to get rows of the queue with nNewWorkers left, of the resource type of the worker or the catch-all one
+        sqlGN = (
+            f"SELECT jobType,resourceType FROM {pandaQueueTableName} "
+            "WHERE queueName=:queueName AND resourceType IN (:resourceType,:rtCatchall) AND nNewWorkers IS NOT NULL AND nNewWorkers>0 "
+        )
+        # sql to decrement nNewWorkers of a row
+        sqlDN = (
+            f"UPDATE {pandaQueueTableName} SET nNewWorkers=nNewWorkers-1 "
+            "WHERE queueName=:queueName AND jobType=:jobType AND resourceType=:resourceType AND nNewWorkers IS NOT NULL AND nNewWorkers>0 "
+        )
         # insert worker if new
         isNew = False
         if workspec.isNew:
@@ -100,8 +107,14 @@ class WorkerModule(BaseModule):
             sqlI = f"INSERT INTO {workTableName} ({WorkSpec.column_names()}) "
             sqlI += WorkSpec.bind_values_expression()
             self.execute(sqlI, workspec.values_list())
-            # decrement nNewWorkers
-            self.execute(sqlDN, {":queueName": workspec.computingSite})
+            # decrement nNewWorkers of one row; the resource type of the worker is preferred over the catch-all one,
+            # and a job type over the catch-all one since the submitter merges job types other than the catch-all one
+            self.execute(sqlGN, {":queueName": workspec.computingSite, ":resourceType": workspec.resourceType, ":rtCatchall": PandaQueueSpec.RT_catchall})
+            resGN = self.cur.fetchall()
+            if resGN:
+                jobType, resourceType = min(resGN, key=lambda row: (row[1] != workspec.resourceType, row[0] == PandaQueueSpec.JT_catchall, row[0]))
+                varMap = {":queueName": workspec.computingSite, ":jobType": jobType, ":resourceType": resourceType}
+                self.execute(sqlDN, varMap)
         else:
             # not update workerID
             workspec.force_not_update("workerID")

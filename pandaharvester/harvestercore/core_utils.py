@@ -688,3 +688,63 @@ def prod_source_label_to_pilot_type(prod_source_label: str) -> str:
         "ptest": "PT",
     }
     return prod_source_label_to_pilot_type_map.get(prod_source_label, "PR")
+
+
+# value of a limit meaning no limit, in configuration (also as "unlimited") and in code
+UNLIMITED = -1
+
+
+def parse_limit(value) -> int | None:
+    """
+    Parse a limit from configuration, e.g. maxWorkers. -1 and "unlimited" (case-insensitive) mean no limit; 0 means a limit of 0.
+    None (null or not set) stays None: how an unset limit works (a default, or not considered) depends on the limit.
+
+    Args:
+        value: value of the limit from configuration
+
+    Returns:
+        int|None: the limit as an int >= 0, UNLIMITED for no limit, or None if not set
+
+    Raises:
+        ValueError: if the value is not a valid limit
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value.strip().lower() == "unlimited":
+            return UNLIMITED
+        raise ValueError(f"invalid limit {value!r}; use an int >= 0, or -1 or 'unlimited' for no limit")
+    if isinstance(value, bool) or not isinstance(value, int) or value < UNLIMITED:
+        raise ValueError(f"invalid limit {value!r}; use an int >= 0, or -1 or 'unlimited' for no limit")
+    return value
+
+
+def has_limit(limit: int | None) -> bool:
+    """
+    Whether a limit limits anything, i.e. is set and not UNLIMITED.
+
+    Args:
+        limit: the limit as from parse_limit
+
+    Returns:
+        bool: True if the limit is an int >= 0
+    """
+    return limit is not None and limit != UNLIMITED
+
+
+def min_limit(*limits: int | None) -> int | None:
+    """
+    Get the smallest of limits, ignoring UNLIMITED and unset (None) ones.
+
+    Args:
+        *limits: limits as from parse_limit
+
+    Returns:
+        int|None: the smallest limit; UNLIMITED if no limit limits anything but one is UNLIMITED; None if none is set
+    """
+    set_limits = [limit for limit in limits if has_limit(limit)]
+    if set_limits:
+        return min(set_limits)
+    if UNLIMITED in limits:
+        return UNLIMITED
+    return None

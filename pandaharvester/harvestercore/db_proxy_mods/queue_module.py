@@ -407,7 +407,7 @@ class QueueModule(BaseModule):
         nQueueLimitWorkerMemory = getattr(queue_config, "nQueueLimitWorkerMemory", None)
         nQueueLimitWorkerMemoryRatio = getattr(queue_config, "nQueueLimitWorkerMemoryRatio", None)
         nQueueLimitWorkerMemoryMin = getattr(queue_config, "nQueueLimitWorkerMemoryMin", None)
-        # initialize
+        # initialize; UNLIMITED (-1) means no limit, None not set
         n_queue_limit_worker_eval = nQueueLimitWorker if nQueueLimitWorker is not None else maxWorkers
         n_queue_limit_worker_per_rt_eval = n_queue_limit_worker_eval
         n_queue_limit_worker_cores_eval = nQueueLimitWorkerCores
@@ -418,10 +418,10 @@ class QueueModule(BaseModule):
         if nQueueLimitWorkerRatio is not None:
             n_queue_limit_worker_by_ratio = int(worker_stats_map["running"]["n"] * nQueueLimitWorkerRatio / 100)
             if nQueueLimitWorkerMin is not None and n_queue_limit_worker_by_ratio < nQueueLimitWorkerMin:
-                n_queue_limit_worker_eval = min(n_queue_limit_worker_eval, nQueueLimitWorkerMin)
-                n_queue_limit_worker_per_rt_eval = min(n_queue_limit_worker_per_rt_eval, math.ceil(nQueueLimitWorkerMin / nRT))
+                n_queue_limit_worker_eval = core_utils.min_limit(n_queue_limit_worker_eval, nQueueLimitWorkerMin)
+                n_queue_limit_worker_per_rt_eval = core_utils.min_limit(n_queue_limit_worker_per_rt_eval, math.ceil(nQueueLimitWorkerMin / nRT))
             else:
-                n_queue_limit_worker_eval = min(n_queue_limit_worker_eval, n_queue_limit_worker_by_ratio)
+                n_queue_limit_worker_eval = core_utils.min_limit(n_queue_limit_worker_eval, n_queue_limit_worker_by_ratio)
                 n_queue_limit_worker_per_rt_eval = n_queue_limit_worker_eval
         if nQueueLimitWorkerCoresRatio is not None:
             n_queue_limit_cores_by_ratio = int(worker_stats_map["running"]["core"] * nQueueLimitWorkerCoresRatio / 100)
@@ -434,12 +434,12 @@ class QueueModule(BaseModule):
                     n_queue_limit_worker_cores_min_eval = max(n_queue_limit_worker_cores_min_eval, n_queue_limit_worker_cores_min_base)
             if n_queue_limit_worker_cores_min_eval is not None and n_queue_limit_cores_by_ratio < n_queue_limit_worker_cores_min_eval:
                 if n_queue_limit_worker_cores_eval is not None:
-                    n_queue_limit_worker_cores_eval = min(n_queue_limit_worker_cores_eval, n_queue_limit_worker_cores_min_eval)
+                    n_queue_limit_worker_cores_eval = core_utils.min_limit(n_queue_limit_worker_cores_eval, n_queue_limit_worker_cores_min_eval)
                 else:
                     n_queue_limit_worker_cores_eval = n_queue_limit_worker_cores_min_eval
             else:
                 if n_queue_limit_worker_cores_eval is not None:
-                    n_queue_limit_worker_cores_eval = min(n_queue_limit_worker_cores_eval, n_queue_limit_cores_by_ratio)
+                    n_queue_limit_worker_cores_eval = core_utils.min_limit(n_queue_limit_worker_cores_eval, n_queue_limit_cores_by_ratio)
                 else:
                     n_queue_limit_worker_cores_eval = n_queue_limit_cores_by_ratio
         if nQueueLimitWorkerMemoryRatio is not None:
@@ -453,12 +453,12 @@ class QueueModule(BaseModule):
                     n_queue_limit_worker_mem_min_eval = max(n_queue_limit_worker_mem_min_eval, n_queue_limit_worker_mem_min_base)
             if n_queue_limit_worker_mem_min_eval is not None and n_queue_limit_mem_by_ratio < n_queue_limit_worker_mem_min_eval:
                 if n_queue_limit_worker_mem_eval is not None:
-                    n_queue_limit_worker_mem_eval = min(n_queue_limit_worker_mem_eval, n_queue_limit_worker_mem_min_eval)
+                    n_queue_limit_worker_mem_eval = core_utils.min_limit(n_queue_limit_worker_mem_eval, n_queue_limit_worker_mem_min_eval)
                 else:
                     n_queue_limit_worker_mem_eval = n_queue_limit_worker_mem_min_eval
             else:
                 if n_queue_limit_worker_mem_eval is not None:
-                    n_queue_limit_worker_mem_eval = min(n_queue_limit_worker_mem_eval, n_queue_limit_mem_by_ratio)
+                    n_queue_limit_worker_mem_eval = core_utils.min_limit(n_queue_limit_worker_mem_eval, n_queue_limit_mem_by_ratio)
                 else:
                     n_queue_limit_worker_mem_eval = n_queue_limit_mem_by_ratio
         # make map
