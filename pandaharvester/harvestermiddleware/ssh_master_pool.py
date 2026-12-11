@@ -81,22 +81,13 @@ class SshMasterPool(object):
         for i in range(num_masters - len(self.pool[dict_key])):
             # make a socket file
             sock_file = os.path.join(sock_dir, f"sock_{remote_host}_{uuid.uuid4().hex}")
-            com = "ssh -M -S {sock_file} "
-            com += "-p {remote_port} {ssh_username}@{remote_host} "
+            com = f"ssh -M -S {sock_file} "
+            com += f"-p {remote_port} {ssh_username}@{remote_host} "
             com += "-o ServerAliveInterval=120 -o ServerAliveCountMax=2 "
             if private_key is not None:
-                com += "-i {private_key} "
+                com += f"-i {private_key} "
             if jump_host is not None and jump_port is not None:
-                com += '-o ProxyCommand="ssh -p {jump_port} {ssh_username}@{jump_host} -W %h:%p" '
-            com = com.format(
-                remote_host=remote_host,
-                remote_port=remote_port,
-                ssh_username=ssh_username,
-                private_key=private_key,
-                jump_host=jump_host,
-                jump_port=jump_port,
-                sock_file=sock_file,
-            )
+                com += f'-o ProxyCommand="ssh -p {jump_port} {ssh_username}@{jump_host} -W %h:%p" '
             loginString = "login_to_be_confirmed_with " + uuid.uuid4().hex
             com += f"'echo {loginString}; bash"
             # list of expected strings

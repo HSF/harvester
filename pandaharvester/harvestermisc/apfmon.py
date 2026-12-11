@@ -339,7 +339,7 @@ class Apfmon(object):
                     r = requests.put(url, data=payload, timeout=self.__worker_timeout)
                     tmp_log.debug(f"worker creation for {apfmon_workers} ended with {r.status_code} {r.text}")
                 except BaseException:
-                    tmp_log.debug("worker creation for {0} failed with".format(apfmon_workers, format(traceback.format_exc())))
+                    tmp_log.debug(f"worker creation for {apfmon_workers} failed with {traceback.format_exc()}")
 
             end_time = time.time()
             tmp_log.debug(f"done (took {end_time - start_time})")

@@ -89,6 +89,7 @@ class WorkSpec(SpecBase):
         "eventFeedLock:text",
         "errorCode:integer",
         "errorDiag:text",
+        "masterQueue:text",
     )
 
     # attributes to skip when slim reading
@@ -129,7 +130,7 @@ class WorkSpec(SpecBase):
     def get_access_point(self):
         # replace placeholders
         if "$" in self.accessPoint:
-            patts = re.findall("\$\{([a-zA-Z\d_.]+)\}", self.accessPoint)
+            patts = re.findall(r"\$\{([a-zA-Z\d_.]+)\}", self.accessPoint)
             for patt in patts:
                 tmpKey = "${" + patt + "}"
                 tmpVar = None
@@ -138,7 +139,7 @@ class WorkSpec(SpecBase):
                 elif patt == "harvesterID":
                     tmpVar = harvester_config.master.harvester_id
                 else:
-                    _match = re.search("^_workerID_((?:\d+.)*\d)$", patt)
+                    _match = re.search(r"^_workerID_((?:\d+.)*\d)$", patt)
                     if _match:
                         workerID_str = str(self.workerID)
                         digit_list = _match.group(1).split(".")
@@ -199,11 +200,6 @@ class WorkSpec(SpecBase):
     # set post processed flag
     def post_processed(self):
         self.postProcessed = 1
-
-    # trigger next lookup
-    def trigger_next_lookup(self):
-        self.nextLookup = True
-        self.modificationTime = core_utils.naive_utcnow() - datetime.timedelta(hours=1)
 
     # trigger propagation
     def trigger_propagation(self):

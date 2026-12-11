@@ -312,18 +312,9 @@ if __name__ == "__main__":
     if config.pilot_version:
         pilot_version_option = f"--pilotversion {config.pilot_version}"
 
-    wrapper_params = "-q {0} -r {1} -s {2} -a {3} {4} {5} {6} {7} {8} {9} {10}".format(
-        config.panda_queue,
-        config.panda_queue,
-        config.panda_site,
-        WORK_DIR,
-        resource_type_option,
-        psl_option,
-        pilot_type_option,
-        job_type_option,
-        config.pilot_url_option,
-        config.python_option,
-        pilot_version_option,
+    wrapper_params = (
+        f"-q {config.panda_queue} -r {config.panda_queue} -s {config.panda_site} -a {WORK_DIR} {resource_type_option} {psl_option} "
+        f"{pilot_type_option} {job_type_option} {config.pilot_url_option} {config.python_option} {pilot_version_option}"
     )
 
     if config.submit_mode == "PUSH":
@@ -332,8 +323,9 @@ if __name__ == "__main__":
         copy_files_in_dir(CONFIG_DIR, WORK_DIR)
 
     wrapper_executable = "/cvmfs/atlas.cern.ch/repo/sw/PandaPilotWrapper/latest/runpilot2-wrapper.sh"
-    command = "/bin/bash {0} {1} -w generic --pilot-user=ATLAS --url=https://pandaserver.cern.ch -d --harvester-submit-mode={2} --allow-same-user=False".format(
-        wrapper_executable, wrapper_params, config.submit_mode
+    command = (
+        f"/bin/bash {wrapper_executable} {wrapper_params} -w generic --pilot-user=ATLAS --url=https://pandaserver.cern.ch -d "
+        f"--harvester-submit-mode={config.submit_mode} --allow-same-user=False"
     )
 
     # extend command to tee the stdout and stderr to a file. We need to return the wrapper exit code, not the tee exit code

@@ -6,6 +6,10 @@ from pandaharvester.harvestercore.job_spec import JobSpec
 from pandaharvester.harvestercore.resource_type_constants import (
     BASIC_RESOURCE_TYPE_MULTI_CORE,
     BASIC_RESOURCE_TYPE_SINGLE_CORE,
+    CAPABILITY_TAG,
+    CRIC_CORE_TAG,
+    CRIC_RAM_TAG,
+    UNIFIED_QUEUE_TAG,
 )
 from pandaharvester.harvestercore.resource_type_mapper import ResourceTypeMapper
 from pandaharvester.harvestercore.work_spec import WorkSpec
@@ -15,6 +19,17 @@ from .base_worker_maker import BaseWorkerMaker
 
 # logger
 _logger = core_utils.setup_logger("simple_worker_maker")
+
+
+# sum of a numeric job parameter over jobs, skipping jobs where it is missing or not a number
+def sum_job_param(jobspec_list, key):
+    total = 0
+    for job_spec in jobspec_list:
+        try:
+            total += job_spec.jobParams[key]
+        except Exception:
+            pass
+    return total
 
 
 # simple maker
@@ -29,11 +44,11 @@ class SimpleWorkerMaker(BaseWorkerMaker):
         job_memory = job_spec.jobParams.get("minRamCount", 0) or 0
         job_core_count = job_spec.jobParams.get("coreCount", 1) or 1
 
-        is_ucore = queue_dict.get("capability", "") == "ucore"
+        is_ucore = queue_dict.get(CAPABILITY_TAG, "") == UNIFIED_QUEUE_TAG
 
         if not job_memory and is_ucore:
-            site_maxrss = queue_dict.get("maxrss", 0) or 0
-            site_corecount = queue_dict.get("corecount", 1) or 1
+            site_maxrss = queue_dict.get(CRIC_RAM_TAG, 0) or 0
+            site_corecount = queue_dict.get(CRIC_CORE_TAG, 1)
 
             if job_core_count == 1:
                 job_memory = int(math.ceil(site_maxrss / site_corecount))
@@ -82,7 +97,7 @@ class SimpleWorkerMaker(BaseWorkerMaker):
     def make_worker(self, jobspec_list, queue_config, job_type, resource_type, prod_source_label="ANY"):
         tmp_log = self.make_logger(_logger, f"queue={queue_config.queueName}:{job_type}:{resource_type}:{prod_source_label}", method_name="make_worker")
 
-        tmp_log.debug(f"jobspec_list: {jobspec_list}")
+        tmp_log.debug(f"PandaIDs: {[job_spec.PandaID for job_spec in jobspec_list]}")
 
         work_spec = WorkSpec()
         work_spec.creationTime = core_utils.naive_utcnow()
@@ -92,19 +107,18 @@ class SimpleWorkerMaker(BaseWorkerMaker):
         queue_dict = panda_queues_dict.get(queue_config.queueName, {})
         associated_params_dict = panda_queues_dict.get_harvester_params(queue_config.queueName)
 
-        is_ucore = queue_dict.get("capability", "") == "ucore"
+        is_ucore = queue_dict.get(CAPABILITY_TAG, "") == UNIFIED_QUEUE_TAG
         # case of traditional (non-ucore) queue: look at the queue configuration
         if not is_ucore:
-            work_spec.nCore = queue_dict.get("corecount", 1) or 1
-            work_spec.minRamCount = queue_dict.get("maxrss", 1) or 1
+            work_spec.nCore = queue_dict.get(CRIC_CORE_TAG, 1)
+            work_spec.minRamCount = queue_dict.get(CRIC_RAM_TAG, 1) or 1
 
         # case of unified queue: look at the job & resource type and queue configuration
         else:
-            catchall = queue_dict.get("catchall", "")
-            if "useMaxRam" in catchall:
+            if "useMaxRam" in queue_dict.get("catchall", ""):
                 # some sites require to always set the maximum memory due to memory killing jobs
-                site_corecount = queue_dict.get("corecount", 1) or 1
-                site_maxrss = queue_dict.get("maxrss", 1) or 1
+                site_corecount = queue_dict.get(CRIC_CORE_TAG, 1)
+                site_maxrss = queue_dict.get(CRIC_RAM_TAG, 1) or 1
 
                 # some cases need to overwrite those values
                 if self.rt_mapper.is_single_core_resource_type(resource_type):
@@ -129,25 +143,13 @@ class SimpleWorkerMaker(BaseWorkerMaker):
             # get info from jobs
             nCore = 0
             minRamCount = 0
-            maxDiskCount = 0
-            maxWalltime = 0
-            ioIntensity = 0
             for jobSpec in jobspec_list:
                 job_core_count, job_memory = self.get_job_core_and_memory(queue_dict, jobSpec)
                 nCore += job_core_count
                 minRamCount += job_memory
-                try:
-                    maxDiskCount += jobSpec.jobParams["maxDiskCount"]
-                except Exception:
-                    pass
-                try:
-                    maxWalltime += jobSpec.jobParams["maxWalltime"]
-                except Exception:
-                    pass
-                try:
-                    ioIntensity += jobSpec.jobParams["ioIntensity"]
-                except Exception:
-                    pass
+            maxDiskCount = sum_job_param(jobspec_list, "maxDiskCount")
+            maxWalltime = sum_job_param(jobspec_list, "maxWalltime")
+            ioIntensity = sum_job_param(jobspec_list, "ioIntensity")
             # update resource type
             job_resource_type = getattr(jobspec_list[0], "resourceType", None)
             if job_resource_type:
@@ -185,9 +187,8 @@ class SimpleWorkerMaker(BaseWorkerMaker):
 
             work_spec.jobType = self.get_job_type(None, job_type, queue_dict, tmp_prod_source_label)
             tmp_log.debug(
-                "get_job_type decided for job_type: {0} (input job_type: {1}, queue_type: {2}, tmp_prod_source_label: {3})".format(
-                    work_spec.jobType, job_type, queue_dict.get("type", None), tmp_prod_source_label
-                )
+                f"get_job_type decided for job_type: {work_spec.jobType} (input job_type: {job_type}, queue_type: {queue_dict.get('type', None)}, "
+                f"tmp_prod_source_label: {tmp_prod_source_label})"
             )
 
         # retrieve queue resource types

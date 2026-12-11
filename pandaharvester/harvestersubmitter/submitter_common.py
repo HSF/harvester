@@ -142,7 +142,11 @@ def get_ce_weighting(
     n_ce = len(ce_endpoint_list)
     worker_limits_dict, worker_ce_stats_dict, worker_ce_backend_throughput_dict, time_window, n_new_workers = worker_ce_all_tuple
     N = float(n_ce)
-    Q = float(worker_limits_dict["nQueueLimitWorker"])
+    # total number of current queuing workers
+    total_Q = float(sum(worker_ce_stats_dict[_k]["submitted"] for _k in worker_ce_stats_dict))
+    # limit of queuing workers; the current number if unlimited (-1) or not set
+    n_queue_limit = worker_limits_dict["nQueueLimitWorker"]
+    Q = total_Q if n_queue_limit is None or n_queue_limit < 0 else float(n_queue_limit)
     # W = float(worker_limits_dict["maxWorkers"])
     Q_good_init = float(
         sum(worker_ce_backend_throughput_dict[_ce][_st] for _st in ("submitted", "running", "finished") for _ce in worker_ce_backend_throughput_dict)
@@ -154,7 +158,6 @@ def get_ce_weighting(
     target_Q = Q + n_new_workers
     if is_slave_queue:
         # take total number of current queuing if slave queue
-        total_Q = sum((float(worker_ce_stats_dict[_k]["submitted"]) for _k in worker_ce_stats_dict))
         target_Q = min(total_Q, Q) + n_new_workers
 
     def _get_thruput(_ce_endpoint):  # inner function
@@ -265,49 +268,43 @@ def choose_ce(weighting):
         return None
 
 
+# string of a limit to display; -1 means no limit, None not set
+def _limit_str(limit):
+    if limit is None:
+        return "unset"
+    if limit < 0:
+        return "unlimited"
+    return str(int(limit))
+
+
 # Get better string to display the statistics and weighting of CEs
 def get_ce_stats_weighting_display(ce_list, worker_ce_all_tuple, ce_weighting, fairshare_percent=None):
     worker_limits_dict, worker_ce_stats_dict, worker_ce_backend_throughput_dict, time_window, n_new_workers = worker_ce_all_tuple
     total_score, ce_weight_dict, ce_thruput_dict, target_Q = ce_weighting
     worker_ce_stats_dict_sub_default = {"submitted": 0, "running": 0}
     worker_ce_backend_throughput_dict_sub_default = {"submitted": 0, "running": 0, "finished": 0}
-    general_dict = {
-        "maxWorkers": int(worker_limits_dict.get("maxWorkers")),
-        "nQueueLimitWorker": int(worker_limits_dict.get("nQueueLimitWorker")),
-        "nNewWorkers": int(n_new_workers),
-        "target_Q": int(target_Q),
-        "history_time_window": int(time_window),
-        "fairshare_percent": fairshare_percent,
-    }
     general_str = (
-        "maxWorkers={maxWorkers} "
-        "nQueueLimitWorker={nQueueLimitWorker} "
-        "nNewWorkers={nNewWorkers} "
-        "target_Q={target_Q} "
-        "hist_timeWindow={history_time_window} "
-        "fairshare_perc={fairshare_percent} "
-    ).format(**general_dict)
+        f"maxWorkers={_limit_str(worker_limits_dict.get('maxWorkers'))} "
+        f"nQueueLimitWorker={_limit_str(worker_limits_dict.get('nQueueLimitWorker'))} "
+        f"nNewWorkers={int(n_new_workers)} "
+        f"target_Q={int(target_Q)} "
+        f"hist_timeWindow={int(time_window)} "
+        f"fairshare_perc={fairshare_percent} "
+    )
     ce_str_list = []
     for _ce in ce_list:
-        schema_sub_dict = {
-            "submitted_now": int(worker_ce_stats_dict.get(_ce, worker_ce_stats_dict_sub_default).get("submitted")),
-            "running_now": int(worker_ce_stats_dict.get(_ce, worker_ce_stats_dict_sub_default).get("running")),
-            "submitted_history": int(worker_ce_backend_throughput_dict.get(_ce, worker_ce_backend_throughput_dict_sub_default).get("submitted")),
-            "running_history": int(worker_ce_backend_throughput_dict.get(_ce, worker_ce_backend_throughput_dict_sub_default).get("running")),
-            "finished_history": int(worker_ce_backend_throughput_dict.get(_ce, worker_ce_backend_throughput_dict_sub_default).get("finished")),
-            "thruput_score": ce_thruput_dict.get(_ce),
-            "weight_score": ce_weight_dict.get(_ce),
-        }
+        ce_stats = worker_ce_stats_dict.get(_ce, worker_ce_stats_dict_sub_default)
+        ce_throughput = worker_ce_backend_throughput_dict.get(_ce, worker_ce_backend_throughput_dict_sub_default)
         ce_str = (
-            '"{_ce}": '
-            "now_S={submitted_now} "
-            "now_R={running_now} "
-            "hist_S={submitted_history} "
-            "hist_R={running_history} "
-            "hist_F={finished_history} "
-            "T={thruput_score:.02f} "
-            "W={weight_score:.03f} "
-        ).format(_ce=_ce, **schema_sub_dict)
+            f'"{_ce}": '
+            f"now_S={int(ce_stats.get('submitted'))} "
+            f"now_R={int(ce_stats.get('running'))} "
+            f"hist_S={int(ce_throughput.get('submitted'))} "
+            f"hist_R={int(ce_throughput.get('running'))} "
+            f"hist_F={int(ce_throughput.get('finished'))} "
+            f"T={ce_thruput_dict.get(_ce):.02f} "
+            f"W={ce_weight_dict.get(_ce):.03f} "
+        )
         ce_str_list.append(ce_str)
     stats_weighting_display_str = general_str + " ; " + " , ".join(ce_str_list)
     return stats_weighting_display_str
