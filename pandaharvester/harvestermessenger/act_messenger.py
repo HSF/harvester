@@ -179,7 +179,7 @@ class ACTMessenger(BaseMessenger):
             return True
         except Exception:
             # get logger
-            tmpLog = core_utils.make_logger(_logger, method_name="setup_access_points")
+            tmpLog = core_utils.make_logger(baseLogger, method_name="setup_access_points")
             core_utils.dump_error_message(tmpLog)
             return False
 
@@ -196,10 +196,6 @@ class ACTMessenger(BaseMessenger):
     def job_requested(self, workspec):
         """Used in pull model to say that worker is ready for a job"""
         return False
-
-    def setup_access_points(self, workspec_list):
-        """Access is through CE so nothing to set up here"""
-        pass
 
     def get_panda_ids(self, workspec):
         """For pull model, get panda IDs assigned to jobs"""

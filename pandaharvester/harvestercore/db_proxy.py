@@ -2324,7 +2324,7 @@ class DBProxy(object):
             sqlFL += "WHERE PandaID=:PandaID AND fileType<>:type "
             # sql to check file with eventRangeID
             sqlFE = f"SELECT 1 c FROM {fileTableName} "
-            sqlFE += "WHERE PandaID=:PandaID AND lfn=:lfn AND eventRangeID=:eventRangeID ".format(fileTableName)
+            sqlFE += "WHERE PandaID=:PandaID AND lfn=:lfn AND eventRangeID=:eventRangeID "
             # sql to insert file
             sqlFI = f"INSERT INTO {fileTableName} ({FileSpec.column_names()}) "
             sqlFI += FileSpec.bind_values_expression()
@@ -5814,7 +5814,7 @@ class DBProxy(object):
             if n_done >= 1:
                 tmpLog.debug(f"released {site_name}")
             else:
-                tmpLog.debug("found nothing to release. Skipped".format(site_name))
+                tmpLog.debug(f"found nothing to release for {site_name}. Skipped")
             # return
             return True
         except Exception:

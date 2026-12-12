@@ -55,7 +55,7 @@ class CobaltSubmitter(PluginBase):
                         baseDir = self.logBaseURL
                     batchLog, stdOut, stdErr = self.get_log_file_names(batchFile, workSpec.batchID)
                     if batchLog is not None:
-                        workSpec.set_log_file("batch_log", "{0}/{0}".format(baseDir, batchLog))
+                        workSpec.set_log_file("batch_log", f"{baseDir}/{batchLog}")
                     if stdOut is not None:
                         workSpec.set_log_file("stdout", f"{baseDir}/{stdOut}")
                     if stdErr is not None:

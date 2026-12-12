@@ -194,7 +194,7 @@ def make_logger(tmp_log, token=None, method_name=None, hook=None):
     if token is not None:
         tmp_str += f" <{token}>"
     else:
-        tmp_str += " :".format(token)
+        tmp_str += " :"
     new_log = LogWrapper(tmp_log, tmp_str, seeMem=with_memory_profile, hook=hook)
     return new_log
 

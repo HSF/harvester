@@ -84,7 +84,7 @@ class Watcher(AgentBase):
                                 tmpLogDuration = tmpLastTime - firstTime
                         except Exception as e:
                             mainLog.warning(f"Skip with error {e.__class__.__name__}: {e}")
-                        tmpMsg = "log={0} : last message at {0}. ".format(logFileName, tmpLastTime)
+                        tmpMsg = f"log={logFileName} : last message at {tmpLastTime}. "
                         if tmpLogDuration is not None:
                             tmpMsg += f"{harvester_config.watcher.nMessages} messages took {tmpLogDuration.total_seconds()} sec"
                         mainLog.debug(tmpMsg)

@@ -87,7 +87,7 @@ class GlobusRucioStager(GlobusBulkStager):
             core_utils.dump_error_message(tmpLog)
             # treat as a temporary error
             tmpStat = None
-            tmpMsg = f"failed to add a rule for {datasetScope}:{datasetName}"
+            tmpMsg = "failed to initialize RucioClient"
             return tmpStat, tmpMsg
         # loop over all transfers
         tmpStat = True

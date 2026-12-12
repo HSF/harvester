@@ -154,7 +154,7 @@ class YodaRucioRseDirectStager(BaseStager):
             elif "failed" in groupStatus:
                 # transfer failure
                 tmpStat = False
-                tmpMsg = f"rucio rule for {datasetScope}:{datasetName} already failed"
+                tmpMsg = f"rucio rule {rucioRule} already failed"
             elif "transferring" in groupStatus or "pending" in groupStatus:
                 # transfer started in Rucio check status
                 try:
