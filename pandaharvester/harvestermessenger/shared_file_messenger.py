@@ -67,7 +67,7 @@ def tar_directory(dir_name, jobspec_filename, tar_name=None, max_depth=None, ext
         if max_depth is not None:
             com += f"-maxdepth {max_depth} "
         com += r"-type f \( " + filter_log_tgz(extra_files) + r"\) "
-        com += r'| grep -v {0} | tr "\n" "\0" | '.format(jobspec_filename)
+        com += rf'| grep -v {jobspec_filename} | tr "\n" "\0" | '
         com += "tar "
         if which("pigz") is None:
             com += "-z "

@@ -255,7 +255,7 @@ class AnalysisAuxPreparator(PluginBase):
             if stderr is not None:
                 stderr = stderr.replace("\n", " ")
             tmpLog.debug(f"stdout: {stdout}")
-            tmpLog.debug("stderr: [0}".format(stderr))
+            tmpLog.debug(f"stderr: {stderr}")
         except Exception:
             core_utils.dump_error_message(tmpLog)
         tmpLog.debug(f"end with return code {return_code}")

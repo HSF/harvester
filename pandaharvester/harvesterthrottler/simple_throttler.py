@@ -70,5 +70,5 @@ class SimpleThrottler(PluginBase):
                     tmpMsg += f"nMissed={nMissed} <= maxMissed={maxMissed} for {str(criteria)}"
                     retVal = False, tmpMsg
                     break
-        tmpLog.debug("ret={0} : {1}".format(*retVal))
+        tmpLog.debug(f"ret={retVal[0]} : {retVal[1]}")
         return retVal

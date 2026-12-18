@@ -18,7 +18,8 @@ jobs:
 
     - name: Check syntax of changed files
       run: |
-        files=$(git diff --name-only origin/master...HEAD -- '*.py')
+        # skip deleted files (lowercase d excludes them)
+        files=$(git diff --name-only --diff-filter=d origin/master...HEAD -- '*.py')
         if [ -n "$files" ]; then
           echo "$files" | xargs -n1 python -m py_compile
         else

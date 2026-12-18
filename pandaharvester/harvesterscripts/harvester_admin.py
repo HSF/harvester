@@ -1,19 +1,13 @@
 import argparse
 import json
 import logging
-import random
 import sys
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import polars as pl
 
 from pandaharvester.harvesterconfig import harvester_config
-from pandaharvester.harvestercore import core_utils
-from pandaharvester.harvestercore import fifos as harvesterFifos
 from pandaharvester.harvestercore.db_proxy_pool import DBProxyPool as DBProxy
-from pandaharvester.harvestercore.work_spec import WorkSpec
 from pandaharvester.harvestermisc.selfcheck import harvesterPackageInfo
 
 # === Polars config for tables =================================
@@ -150,12 +144,6 @@ def table_print(rows):
     print(pl.DataFrame(rows))
 
 
-def multithread_executer(func, n_objects, n_threads, initializer=None, initargs=()):
-    with ThreadPoolExecutor(n_threads, initializer=initializer, initargs=initargs) as _pool:
-        retIterator = _pool.map(func, range(n_objects))
-    return retIterator
-
-
 def get_harvester_attributes():
     attr_list = [
         "harvesterID",
@@ -164,24 +152,6 @@ def get_harvester_attributes():
         "harvester_config",
     ]
     return attr_list
-
-
-def repopulate_fifos(*names):
-    fifo_class_name_map = {
-        "monitor": "MonitorFIFO",
-    }
-    if len(names) > 0:
-        fifo_class_name_list = [fifo_class_name_map.get(name) for name in names]
-    else:
-        fifo_class_name_list = fifo_class_name_map.values()
-    for fifo_class_name in fifo_class_name_list:
-        if fifo_class_name is None:
-            continue
-        fifo = getattr(harvesterFifos, fifo_class_name)()
-        if not fifo.enabled:
-            continue
-        fifo.populate(clear_fifo=True)
-        print(f"Repopulated {fifo.titleName} fifo")
 
 
 # TODO
@@ -214,114 +184,45 @@ def get(arguments):
         json_print(harvester_config.config_dict)
 
 
-def fifo_benchmark(arguments):
-    n_objects = arguments.n_objects
-    n_threads = arguments.n_threads
-    sum_dict = {
-        "put_n": 0,
-        "put_time": 0.0,
-        "get_time": 0.0,
-        "get_protective_time": 0.0,
-        "clear_time": 0.0,
-    }
-    thread_lock = threading.Lock()
-    thread_fifo_map = {}
-
-    def _thread_initializer():
-        thread_id = threading.get_ident()
-        with thread_lock:
-            thread_fifo_map[thread_id] = harvesterFifos.BenchmarkFIFO()
-
-    def _put_object(i_index):
-        mq = thread_fifo_map.get(threading.get_ident())
-        if mq is None:
-            return
-        workspec = WorkSpec()
-        workspec.workerID = i_index
-        data = {"random": [(i_index**2) % 2**16, random.random()]}
-        workspec.workAttributes = data
-        mq.put(workspec)
-
-    def _get_object(i_index):
-        mq = thread_fifo_map.get(threading.get_ident())
-        if mq is None:
-            return
-        return mq.get(timeout=3, protective=False)
-
-    def _get_object_protective(i_index):
-        mq = thread_fifo_map.get(threading.get_ident())
-        if mq is None:
-            return
-        return mq.get(timeout=3, protective=True)
-
-    def put_test():
-        sw = core_utils.get_stopwatch()
-        sw.reset()
-        multithread_executer(_put_object, n_objects, n_threads, _thread_initializer)
-        sum_dict["put_time"] += sw.get_elapsed_time_in_sec()
-        sum_dict["put_n"] += 1
-        print(f"Put {n_objects} objects by {n_threads} threads" + sw.get_elapsed_time())
-        benchmark_mq = harvesterFifos.BenchmarkFIFO()
-        print(f"Now fifo size is {benchmark_mq.size()}")
-        del benchmark_mq
-
-    def get_test():
-        sw = core_utils.get_stopwatch()
-        sw.reset()
-        multithread_executer(_get_object, n_objects, n_threads, _thread_initializer)
-        sum_dict["get_time"] = sw.get_elapsed_time_in_sec()
-        print(f"Get {n_objects} objects by {n_threads} threads" + sw.get_elapsed_time())
-        benchmark_mq = harvesterFifos.BenchmarkFIFO()
-        print(f"Now fifo size is {benchmark_mq.size()}")
-        del benchmark_mq
-
-    def get_protective_test():
-        sw = core_utils.get_stopwatch()
-        sw.reset()
-        multithread_executer(_get_object_protective, n_objects, n_threads, _thread_initializer)
-        sum_dict["get_protective_time"] = sw.get_elapsed_time_in_sec()
-        print(f"Get {n_objects} objects protective dequeue by {n_threads} threads" + sw.get_elapsed_time())
-        benchmark_mq = harvesterFifos.BenchmarkFIFO()
-        print(f"Now fifo size is {benchmark_mq.size()}")
-        del benchmark_mq
-
-    def clear_test():
-        benchmark_mq = harvesterFifos.BenchmarkFIFO()
-        sw = core_utils.get_stopwatch()
-        sw.reset()
-        benchmark_mq.fifo.clear()
-        sum_dict["clear_time"] = sw.get_elapsed_time_in_sec()
-        print("Cleared fifo" + sw.get_elapsed_time())
-        print(f"Now fifo size is {benchmark_mq.size()}")
-        del benchmark_mq
-
-    # Benchmark
-    print("Start fifo benchmark ...")
-    benchmark_mq = harvesterFifos.BenchmarkFIFO()
-    benchmark_mq.fifo.clear()
-    print("Cleared fifo")
-    put_test()
-    get_test()
-    put_test()
-    get_protective_test()
-    put_test()
-    clear_test()
-    print("Finished fifo benchmark")
-    # summary
-    print("Summary:")
-    print(f"FIFO plugin is: {benchmark_mq.fifo.__class__.__name__}")
-    print(f"Benchmark with {n_objects} objects by {n_threads} threads")
-    print(f"Put            : {1000.0 * sum_dict['put_time'] / (sum_dict['put_n'] * n_objects):.3f} ms / obj")
-    print(f"Get            : {1000.0 * sum_dict['get_time'] / n_objects:.3f} ms / obj")
-    print(f"Get protective : {1000.0 * sum_dict['get_protective_time'] / n_objects:.3f} ms / obj")
-    print(f"Clear          : {1000.0 * sum_dict['clear_time'] / n_objects:.3f} ms / obj")
-
-
-def fifo_repopulate(arguments):
-    if "ALL" in arguments.name_list:
-        repopulate_fifos()
+def monitor_status(arguments):
+    dbProxy = DBProxy()
+    res_obj = dbProxy.get_worker_check_stats()
+    if res_obj is None:
+        mainLogger.critical("Failed to get worker check schedule. See panda-db_proxy.log")
+        return 1
+    if arguments.json:
+        json_print(res_obj)
     else:
-        repopulate_fifos(*arguments.name_list)
+        print(f"Workers scheduled : {res_obj['n_total']}")
+        print(f"Due (not leased)  : {res_obj['n_due']}")
+        print(f"Being checked     : {res_obj['n_leased']}")
+        print(f"Lag               : {res_obj['lag']:.0f} sec")
+        print(f"Per priority      : {res_obj['per_priority']}")
+        print(f"Per last trigger  : {res_obj['per_trigger']}")
+
+
+def monitor_repopulate(arguments):
+    from pandaharvester.harvesterbody.monitor import get_schedule_config
+
+    config, _ = get_schedule_config()
+    dbProxy = DBProxy()
+    res_obj = dbProxy.reconcile_worker_checks(
+        config.default_check_interval, config.max_schedule_ahead, config.stale_check_age, jitter_fraction=config.first_check_jitter
+    )
+    if res_obj is None:
+        mainLogger.critical("Failed to repopulate worker check schedule. See panda-db_proxy.log")
+        return 1
+    print(
+        f"Added schedules of {res_obj['n_inserted']} workers, removed {res_obj['n_deleted']} obsolete ones, "
+        f"made due {res_obj['n_clamped']} scheduled too far ahead; "
+        f"{res_obj['n_stale']} active workers not checked for longer than {config.stale_check_age} sec"
+    )
+    if arguments.now:
+        for queue_name in arguments.queue_list or [None]:
+            n_workers = dbProxy.force_worker_checks(queue_name)
+            print(f"Made due now {n_workers} workers" + ("" if queue_name is None else f" of {queue_name}"))
+    elif arguments.queue_list:
+        raise RuntimeError("<queue_name> is only used with --now")
 
 
 def cacher_refresh(arguments):
@@ -345,10 +246,12 @@ def qconf_list(arguments):
 def qconf_refresh(arguments):
     from pandaharvester.harvestercore.queue_config_mapper import QueueConfigMapper
 
-    qcm = QueueConfigMapper()
-    qcm._update_last_reload_time()
-    qcm.lastUpdate = None
-    qcm.load_data(refill_table=arguments.refill)
+    # without update_db, to fill pq_table below with an error if failed
+    qcm = QueueConfigMapper(update_db=False)
+    if not qcm.request_reload():
+        raise RuntimeError("failed to request running processes to reload")
+    # fill_pq_table loads the queue config first
+    qcm.fill_pq_table(refill_table=arguments.refill)
 
 
 def qconf_dump(arguments):
@@ -398,21 +301,12 @@ def kill_workers(arguments):
         {"status": status_in, "computingSite": computingSite_in, "computingElement": computingElement_in, "submissionHost": submissionHost_in}
     )
     if retVal is not None:
-        msg_temp = (
-            "Sweeper will soon kill {n_workers} workers, with "
-            "status in {status_in}, "
-            "computingSite in {computingSite_in}, "
-            "computingElement in {computingElement_in}, "
-            "submissionHost in {submissionHost_in}"
-        )
         print(
-            msg_temp.format(
-                n_workers=retVal,
-                status_in=status_in,
-                computingSite_in=computingSite_in,
-                computingElement_in=computingElement_in,
-                submissionHost_in=submissionHost_in,
-            )
+            f"Sweeper will soon kill {retVal} workers, with "
+            f"status in {status_in}, "
+            f"computingSite in {computingSite_in}, "
+            f"computingElement in {computingElement_in}, "
+            f"submissionHost in {submissionHost_in}"
         )
     else:
         mainLogger.critical("Failed to kill workers. See panda-db_proxy.log")
@@ -457,9 +351,9 @@ commandMap = {
     "test": test,
     # get commands
     "get": get,
-    # fifo commands
-    "fifo_benchmark": fifo_benchmark,
-    "fifo_repopulate": fifo_repopulate,
+    # monitor commands
+    "monitor_status": monitor_status,
+    "monitor_repopulate": monitor_repopulate,
     # cacher commands
     "cacher_refresh": cacher_refresh,
     # qconf commands
@@ -492,19 +386,21 @@ def main():
     get_parser.set_defaults(which="get")
     get_parser.add_argument("attribute", type=str, action="store", metavar="<attribute>", choices=get_harvester_attributes(), help="attribute")
 
-    # fifo parser
-    fifo_parser = subparsers.add_parser("fifo", help="fifo related")
-    fifo_subparsers = fifo_parser.add_subparsers()
-    # fifo benchmark command
-    fifo_benchmark_parser = fifo_subparsers.add_parser("benchmark", help="benchmark fifo backend")
-    fifo_benchmark_parser.set_defaults(which="fifo_benchmark")
-    fifo_benchmark_parser.add_argument("-n", type=int, dest="n_objects", action="store", default=500, metavar="<N>", help="Benchmark with N objects")
-    fifo_benchmark_parser.add_argument("-t", type=int, dest="n_threads", action="store", default=1, metavar="<N>", help="Benchmark with N threads")
-    # fifo repopuate command
-    fifo_repopulate_parser = fifo_subparsers.add_parser("repopulate", help="Repopulate agent fifo")
-    fifo_repopulate_parser.set_defaults(which="fifo_repopulate")
-    fifo_repopulate_parser.add_argument(
-        "name_list", nargs="+", type=str, action="store", metavar="<agent_name>", help='Name of agent fifo, e.g. "monitor" ("ALL" for all)'
+    # monitor parser
+    monitor_parser = subparsers.add_parser("monitor", help="monitor related")
+    monitor_subparsers = monitor_parser.add_subparsers()
+    # monitor status command
+    monitor_status_parser = monitor_subparsers.add_parser("status", help="Show the state of the worker check schedule")
+    monitor_status_parser.set_defaults(which="monitor_status")
+    monitor_status_parser.add_argument("-J", "--json", dest="json", action="store_true", help="Show results in JSON format")
+    # monitor repopulate command
+    monitor_repopulate_parser = monitor_subparsers.add_parser(
+        "repopulate", help="Make the worker check schedule consistent with workers now; optionally make workers due now"
+    )
+    monitor_repopulate_parser.set_defaults(which="monitor_repopulate")
+    monitor_repopulate_parser.add_argument("--now", dest="now", action="store_true", help="Also make workers due now, before others")
+    monitor_repopulate_parser.add_argument(
+        "queue_list", nargs="*", type=str, action="store", metavar="<queue_name>", help="With --now, only workers of these queues; all if none"
     )
 
     # cacher parser

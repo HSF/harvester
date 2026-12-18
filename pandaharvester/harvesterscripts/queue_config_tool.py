@@ -10,7 +10,8 @@ def list_active_queues():
     qs = qcm.get_active_queues()
     ks = sorted(qs.keys())
     for k in ks:
-        print(k)
+        prefix = " * " if qs[k].is_subqueue else "   "
+        print(f"{prefix}{k}")
 
 
 def list_config_ids():
@@ -64,9 +65,9 @@ def help(o=None):
         __builtins__.help(o)
     else:
         maxLen = len(max(globals(), key=len))
-        print(("{0:" + str(maxLen) + "} : {1}").format("function name", "description"))
+        print(f"{'function name':{maxLen}} : description")
         print("-" * maxLen + "- -" + "-" * maxLen)
         for i in sorted(globals()):
             v = globals()[i]
             if isinstance(v, types.FunctionType):
-                print(("{0:" + str(maxLen) + "} : {1}").format(i, v.__doc__))
+                print(f"{i:{maxLen}} : {v.__doc__}")

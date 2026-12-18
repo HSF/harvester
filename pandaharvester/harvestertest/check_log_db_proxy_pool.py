@@ -11,7 +11,7 @@ logdir = logger_config.daemon["logdir"]
 data = dict()
 with open(os.path.join(logdir, "panda-db_proxy_pool.log")) as f:
     for line in f:
-        m = re.search("<method=([^>]+)> release lock .* (\d+\.\d+) ", line)
+        m = re.search(r"<method=([^>]+)> release lock .* (\d+\.\d+) ", line)
         if m is not None:
             method = m.group(1)
             exeTime = float(m.group(2))

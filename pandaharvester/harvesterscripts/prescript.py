@@ -2,7 +2,6 @@ import argparse
 import os
 import sys
 
-from pandaharvester.harvesterconfig import harvester_config
 from pandaharvester.harvestermisc.selfcheck import harvesterPackageInfo
 
 
@@ -25,13 +24,6 @@ def main():
         hpi.renew_local_info()
     else:
         print("Harvester package unchanged. Skipped")
-
-    # if enabled, clean up inactive fifo tables
-    if hasattr(harvester_config.monitor, "fifoEnable") and harvester_config.monitor.fifoEnable:
-        from pandaharvester.harvestercore.fifos import ManagementFIFO
-
-        mfifo = ManagementFIFO()
-        mfifo.cleanup_tables()
 
     # done
     pass

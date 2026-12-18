@@ -57,16 +57,16 @@ class TinyThrottler(PluginBase):
                         num_cores += n_workers * n_core_factor
         return num_cores
 
-    def evaluate_rule(self, rules, queues, retVal, status=['submitted']):
+    def evaluate_rule(self, rules, queues, retVal, status=["submitted"]):
         for rule in rules:
-            if rule['level'] == 'cores':
+            if rule["level"] == "cores":
                 total_cores = 0
                 for queue_name in queues:
-                    worker_stats = queues[queue_name]['stats']
-                    q_config = queues[queue_name]['queue_config']
+                    worker_stats = queues[queue_name]["stats"]
+                    q_config = queues[queue_name]["queue_config"]
                     n_cores = self.get_num_cores(worker_stats, status, q_config)
                     total_cores += n_cores
-                maxCores = rule['maxCores']
+                maxCores = rule["maxCores"]
                 if total_cores > maxCores:
                     if self.logicType == "OR":
                         tmpMsg = f"logic={self.logicType} and "
@@ -79,13 +79,13 @@ class TinyThrottler(PluginBase):
                         tmpMsg += f"total_cores={total_cores} > maxCores={maxCores} for {str(rule)}"
                         retVal = False, tmpMsg
                         break
-            elif rule['level'] == 'workers':
+            elif rule["level"] == "workers":
                 total_workers = 0
                 for queue_name in queues:
-                    worker_stats = queues[queue_name]['stats']
+                    worker_stats = queues[queue_name]["stats"]
                     num_workers = self.get_num_workers(worker_stats, status)
                     total_workers += num_workers
-                maxWorkers = rule['maxWorkers']
+                maxWorkers = rule["maxWorkers"]
                 if total_workers > maxWorkers:
                     if self.logicType == "OR":
                         tmpMsg = f"logic={self.logicType} and "
@@ -112,7 +112,7 @@ class TinyThrottler(PluginBase):
         # loop over all rules
         criteriaList = []
         maxMissedList = []
-        timeNow = datetime.datetime.utcnow()
+        timeNow = core_utils.naive_utcnow()
         for rule in self.rulesForMissed:
             # convert rule to criteria
             if rule["level"] == "site":
@@ -153,7 +153,7 @@ class TinyThrottler(PluginBase):
                     tmpMsg += f"nMissed={nMissed} <= maxMissed={maxMissed} for {str(criteria)}"
                     retVal = False, tmpMsg
                     break
-        tmpLog.debug("rulesForMissed ret={0} : {1}".format(*retVal))
+        tmpLog.debug(f"rulesForMissed ret={retVal[0]} : {retVal[1]}")
         if retVal[0]:
             return retVal
 
@@ -163,31 +163,31 @@ class TinyThrottler(PluginBase):
 
             job_stats = self.dbProxy.get_worker_stats_bulk(None)
 
-            tmpLog.debug("site family name: %s" % site_name)
+            tmpLog.debug(f"site family name: {site_name}")
 
             all_queue_config = queue_config_mapper.get_all_queues()
             for queue_name in all_queue_config:
                 q_config = all_queue_config[queue_name]
                 if q_config.siteFamily == site_name:
-                    queues[queue_name] = {'queue_config': q_config, 'stats': {}}
+                    queues[queue_name] = {"queue_config": q_config, "stats": {}}
                     if queue_name in job_stats:
-                        queues[queue_name]['stats'] = job_stats[queue_name]
+                        queues[queue_name]["stats"] = job_stats[queue_name]
 
-            tmpLog.debug("queues: %s" % queues)
+            tmpLog.debug(f"queues: {queues}")
 
             if self.rulesForSiteFamilySubmitted:
-                retVal = self.evaluate_rule(self.rulesForSiteFamilySubmitted, queues, retVal, status=['submitted'])
-                tmpLog.debug("rulesForSiteFamilySubmitted ret={0} : {1}".format(*retVal))
+                retVal = self.evaluate_rule(self.rulesForSiteFamilySubmitted, queues, retVal, status=["submitted"])
+                tmpLog.debug(f"rulesForSiteFamilySubmitted ret={retVal[0]} : {retVal[1]}")
                 if retVal[0]:
                     return retVal
             if self.rulesForSiteFamilyRunning:
-                retVal = self.evaluate_rule(self.rulesForSiteFamilyRunning, queues, retVal, status=['running'])
-                tmpLog.debug("rulesForSiteFamilyRunning ret={0} : {1}".format(*retVal))
+                retVal = self.evaluate_rule(self.rulesForSiteFamilyRunning, queues, retVal, status=["running"])
+                tmpLog.debug(f"rulesForSiteFamilyRunning ret={retVal[0]} : {retVal[1]}")
                 if retVal[0]:
                     return retVal
             if self.rulesForSiteFamilySubmittedRunning:
-                retVal = self.evaluate_rule(self.rulesForSiteFamilySubmittedRunning, queues, retVal, status=['submitted', 'running'])
-                tmpLog.debug("rulesForSiteFamilySubmittedRunning ret={0} : {1}".format(*retVal))
+                retVal = self.evaluate_rule(self.rulesForSiteFamilySubmittedRunning, queues, retVal, status=["submitted", "running"])
+                tmpLog.debug(f"rulesForSiteFamilySubmittedRunning ret={retVal[0]} : {retVal[1]}")
                 if retVal[0]:
                     return retVal
         return retVal
