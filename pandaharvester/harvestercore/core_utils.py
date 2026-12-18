@@ -511,8 +511,16 @@ def decrypt_string(key_phrase, cipher_text):
     return c.decrypt(cipher_text)
 
 
-# set permission
-def set_file_permission(path):
+# get umask of the process; reading it requires setting it temporarily, so use the strictest value meanwhile
+# to never make files created by other threads in the meantime too open
+def get_umask():
+    umask = os.umask(0o077)
+    os.umask(umask)
+    return umask
+
+
+# set permission of a file or all files under a directory according to umask
+def set_file_permission(path, umask=None):
     if not os.path.exists(path):
         return
     targets = []
@@ -521,16 +529,16 @@ def set_file_permission(path):
     else:
         for root, dirs, files in os.walk(path):
             targets += [os.path.join(root, f) for f in files]
-    umask = os.umask(0)
+    if umask is None:
+        umask = get_umask()
     uid = os.getuid()
     gid = os.getgid()
     for f in targets:
         try:
-            os.chmod(f, 0o666 - umask)
+            os.chmod(f, 0o666 & ~umask)
             os.chown(f, uid, gid)
         except Exception:
             pass
-    os.umask(umask)
 
 
 # get unique queue name

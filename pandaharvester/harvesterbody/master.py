@@ -198,8 +198,7 @@ def main(daemon_mode=True):
     uid = pwd.getpwnam(harvester_config.master.uname).pw_uid
     gid = grp.getgrnam(harvester_config.master.gname).gr_gid
     # get umask
-    umask = os.umask(0)
-    os.umask(umask)
+    umask = core_utils.get_umask()
     # memory logging
     if options.memLogging:
         core_utils.enable_memory_profiling()
@@ -236,8 +235,8 @@ def main(daemon_mode=True):
         if not options.singleMode:
             dc.pidfile = None
         if options.pid:
-            core_utils.set_file_permission(options.pid)
-        core_utils.set_file_permission(logger_config.daemon["logdir"])
+            core_utils.set_file_permission(options.pid, umask)
+        core_utils.set_file_permission(logger_config.daemon["logdir"], umask)
         tmp_log = core_utils.make_logger(_logger, f"pid={os.getpid()}", method_name="main")
         tmp_log.info(f"start : version = {panda_pkg_info.release_version}, last_commit = {commit_timestamp.timestamp}")
 
