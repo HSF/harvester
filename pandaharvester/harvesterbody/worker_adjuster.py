@@ -721,6 +721,34 @@ class WorkerAdjuster:
             self.throttlerMap[queue_name] = cached
         return cached[1]
 
+    # set nQueue of a queue to the number of waiting workers in the batch system, where the monitor plugin counts them there
+    def _set_n_queue_from_batch_system(self, queue_config, pilot_types_per_rt, queue_tag, tmp_log):
+        """
+        The number in DB follows the batch system only as fast as the monitor ends workers; workers that are gone but not yet ended keep it high
+        and stop submission. The plugin counts the queue as a whole. DB has every worker submitted, so a resource type and pilot type with none
+        waiting in DB has none in the batch system either, and the count belongs to the only one that has some. The number in DB is kept when
+        several have some, and when the batch system cannot be read.
+
+        Args:
+            queue_config: Queue configuration
+            pilot_types_per_rt (dict): {resource_type: {pilot_type: {"nQueue": int, ...}}} of the queue, updated in place
+            queue_tag (str): Tag of the queue in logs
+            tmp_log: Logger
+        """
+        all_vals = [val for pilot_type_dict in pilot_types_per_rt.values() for val in pilot_type_dict.values()]
+        vals = [val for val in all_vals if val["nQueue"] > 0] or all_vals
+        if len(vals) != 1:
+            return
+        try:
+            count_waiting_workers = getattr(self.pluginFactory.get_plugin(queue_config.monitor), "count_waiting_workers", None)
+            n_waiting = count_waiting_workers() if count_waiting_workers is not None else None
+        except Exception as e:
+            tmp_log.error(f"{queue_tag}failed to count waiting workers in the batch system; nQueue={vals[0]['nQueue']} in DB used: {e.__class__.__name__}: {e}")
+            return
+        if n_waiting is not None:
+            tmp_log.debug(f"{queue_tag}nQueue={n_waiting} counted in the batch system ({vals[0]['nQueue']} in DB)")
+            vals[0]["nQueue"] = n_waiting
+
     # get limits and current usage of a queue
     def _get_queue_limits(self, queue_name, queue_config):
         worker_limits_dict, worker_stats_map = self.dbProxy.get_worker_limits(queue_name, queue_config)
@@ -1118,6 +1146,11 @@ class WorkerAdjuster:
                 self._distribute_new_workers_to_pilot_types(
                     static_num_workers, queue_name, queue_config, panda_queues_dict.get(queue_name, {}), job_stats_new_df, queue_tag_map[queue_name], tmp_log
                 )
+
+            # number of waiting workers from the batch system
+            for queue_name, queue_config in queue_config_map.items():
+                if queue_config is not None:
+                    self._set_n_queue_from_batch_system(queue_config, static_num_workers[queue_name][DEFAULT_JOB_TYPE], queue_tag_map[queue_name], tmp_log)
 
             # define num of new workers
             dyn_num_workers = copy.deepcopy(static_num_workers)
