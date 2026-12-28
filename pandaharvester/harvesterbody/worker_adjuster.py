@@ -728,10 +728,12 @@ class WorkerAdjuster:
         and stop submission. The plugin counts the queue as a whole. DB has every worker submitted, so a resource type and pilot type with none
         waiting in DB has none in the batch system either, and the count belongs to the only one that has some. The number in DB is kept when
         several have some, and when the batch system cannot be read.
+        Workers that no longer wait in the batch system may have started since the monitor checked them. They are added to nRunning until it
+        checks them again, so that their total, which is compared with maxWorkers, stays the one in DB.
 
         Args:
             queue_config: Queue configuration
-            pilot_types_per_rt (dict): {resource_type: {pilot_type: {"nQueue": int, ...}}} of the queue, updated in place
+            pilot_types_per_rt (dict): {resource_type: {pilot_type: {"nQueue": int, "nRunning": int, ...}}} of the queue, updated in place
             queue_tag (str): Tag of the queue in logs
             tmp_log: Logger
         """
@@ -746,8 +748,10 @@ class WorkerAdjuster:
             tmp_log.error(f"{queue_tag}failed to count waiting workers in the batch system; nQueue={vals[0]['nQueue']} in DB used: {e.__class__.__name__}: {e}")
             return
         if n_waiting is not None:
-            tmp_log.debug(f"{queue_tag}nQueue={n_waiting} counted in the batch system ({vals[0]['nQueue']} in DB)")
+            n_no_longer_waiting = max(vals[0]["nQueue"] - n_waiting, 0)
+            tmp_log.debug(f"{queue_tag}nQueue={n_waiting} counted in the batch system ({vals[0]['nQueue']} in DB); {n_no_longer_waiting} added to nRunning")
             vals[0]["nQueue"] = n_waiting
+            vals[0]["nRunning"] += n_no_longer_waiting
 
     # get limits and current usage of a queue
     def _get_queue_limits(self, queue_name, queue_config):
