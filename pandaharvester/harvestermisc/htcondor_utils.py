@@ -386,6 +386,14 @@ class CondorJobQuery(CondorClient, metaclass=SingletonWithID):
         # Return
         return job_ads_all_dict
 
+    @CondorClient.renew_session_and_retry
+    def count_waiting_jobs(self, constraint):
+        """
+        Number of idle jobs of this harvester in the schedd that meet the constraint, queried without the cache
+        """
+        full_constraint = f'harvesterID =?= "{harvesterID}" && JobStatus == 1 && ({constraint})'
+        return sum(1 for _ in self.schedd.query(constraint=full_constraint, projection=["ClusterId"]))
+
     # get condor jobs from the cache shared in DB, refreshing the cache from the schedd when due
     def query_from_cache(self, batchIDs_set, allJobs=False, to_update_cache=False):
         """
